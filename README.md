@@ -182,4 +182,4 @@ agy-unlock-analog doctor
 ## Готовый exe (без Python)
 
 Последняя сборка: https://github.com/trustybird/agy-unlock/releases —
-файл `agy-unlock_v1.0.exe`. Скачай и запусти, меню всё покажет.
+файл `agy-unlock_v2.2.6.exe`. Скачай и запусти, меню всё покажет.
