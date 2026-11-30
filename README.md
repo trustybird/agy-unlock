@@ -7,7 +7,7 @@
 - Сам находит установленные приложения и патчит проверку региона:
   - Antigravity 2.0 — бинарь `language_server`;
   - Antigravity CLI — бинарь `agy`;
-  - Antigravity IDE — файл `main.js` (плюс чистка кэшей);
+  - Antigravity IDE — файл `main.js` (патч байтовый: CRLF в сборках 2.34 сохраняется, плюс чистка кэшей);
   - Antigravity Desktop — `resources/app.asar` (см. ниже).
 - Два механизма на бинарях, дополняют друг друга:
   - **байтовые гейты** — точечные правки переходов (`hasValidAuth`,
@@ -140,6 +140,37 @@ agy-unlock-analog doctor
 4. **Регион на стороне сети.** Клиентский патч снимает проверку в клиенте,
    но Google отказывает и по сети — нужен geo-DNS или VPN на всю систему.
    Показывает `doctor`.
+
+### Если IDE не патчится (сборка 2.34, CRLF)
+
+В новых сборках Antigravity IDE файл
+`%LOCALAPPDATA%\Programs\Antigravity IDE\resources\app\out\main.js`
+поставляется с переводами строк CRLF (`\r\n`). Старые патчеры ищут гейт
+по шаблону с LF и из-за этого пишут `mainjs-missing` / `pattern-not-found`.
+Здесь CRLF не проблема: `main.js` читается и патчится как **байты**, меняется
+только сам гейт, переводы строк и строковые литералы остаются нетронутыми.
+
+Если `unlock ide` всё же пишет `ide-gate-missing`, патчер теперь добавляет
+подсказку: переводы строк, число `.isGoogleInternal`, версию из
+`app/package.json`. Проверьте:
+
+```sh
+agy-unlock-analog status        # показывает версию IDE и newlines
+agy-unlock-analog doctor        # отдельная строка ide: ...
+agy-unlock-analog unlock ide
+```
+
+- Если в подсказке указана сборка **2.34+** и модульный шелл
+  (`languageServer`/`ipcHandlers`) — auth ушёл в `language_server`, и
+  JS-патч IDE **не нужен**: достаточно `agy-unlock-analog unlock manager`
+  (и `unlock cli` для CLI).
+- Если версия старее — обновите патчер до свежей версии из этого репозитория
+  и/или выполните `agy-unlock-analog learn ide` (новые сигнатуры).
+- Если на скриншоте ошибка `mainjs-missing` — это **другой патчер**: в этом
+  репозитории такого кода нет. Поставьте свежую версию отсюда:
+  `irm https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.ps1 | iex`.
+
+Регресс-тесты обработчика CRLF: `python -m unittest discover -s tests -v`.
 
 Проверить состояние одной командой:
 

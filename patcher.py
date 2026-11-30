@@ -322,10 +322,19 @@ CLI_ARM64 = Gate(
 )
 
 # -- ide main.js (vezlin tolerant regex + QNIX single-replace) --
-IDE_STOCK_RE = re.compile(
+# Патчим main.js на уровне БАЙТОВ, а не текста: read_text() в Python
+# незаметно преобразует CRLF -> LF по всему файлу (universal newlines).
+# Сборки IDE 2.34 поставляют out/main.js с CRLF, и старый путь переписывал
+# весь файл, меняя переводы строк и содержимое строковых литералов.
+# Байтовый regex видит \r\n как есть и меняет только сам гейт.
+_IDE_STOCK_PATTERN = (
     r"(resetIsTierGCPTos\(\)[ \t\r\n]*[,;][ \t\r\n]*)(?:this|[A-Za-z_$0-9]+)"
     r"(?:\.[A-Za-z_$0-9]+)*\.isGoogleInternal")
-IDE_PATCHED_RE = re.compile(r"resetIsTierGCPTos\(\)[ \t\r\n]*[,;][ \t\r\n]*true")
+_IDE_PATCHED_PATTERN = r"resetIsTierGCPTos\(\)[ \t\r\n]*[,;][ \t\r\n]*true"
+IDE_STOCK_RE = re.compile(_IDE_STOCK_PATTERN)
+IDE_PATCHED_RE = re.compile(_IDE_PATCHED_PATTERN)
+IDE_STOCK_BRE = re.compile(_IDE_STOCK_PATTERN.encode("ascii"))
+IDE_PATCHED_BRE = re.compile(_IDE_PATCHED_PATTERN.encode("ascii"))
 
 
 # -- desktop v2.4+: модульный шелл (подход confeden/Antigravity) --
@@ -1451,28 +1460,105 @@ def scan_cli(path: Path):
     return ("unknown", {}, {})
 
 
-def _ide_text_for_ex(path: Path) -> tuple[str | None, str | None]:
-    """(текст, error) для IDE/desktop-цели. error: locked|entry-missing|read-error:*."""
+def _ide_bytes_for_ex(path: Path) -> tuple[bytes | None, str | None]:
+    """(байты, error) для IDE/desktop-цели. error: locked|entry-missing|read-error:*.
+
+    Читаем сырые байты: переводы строк (CRLF в IDE 2.34) должны дожить
+    до патча без изменений — патч меняет только гейт, а не весь файл.
+    """
     if path.suffix == ".asar":
         last = "entry-missing"
         for rel in ("dist/main.js", "out/main.js"):
             raw, err = asar_read_entry_ex(path, rel)
             if raw is not None:
-                return raw.decode("utf-8", errors="replace"), None
+                return raw, None
             if err == "locked":
                 return None, "locked"
             if err:
                 last = err
         return None, last
     try:
-        return path.read_text(encoding="utf-8"), None
+        return path.read_bytes(), None
     except OSError as e:
         return None, f"read-error: {e}"
+
+
+def _ide_text_for_ex(path: Path) -> tuple[str | None, str | None]:
+    """(текст, error) для IDE/desktop-цели (только для чтения/логирования)."""
+    raw, err = _ide_bytes_for_ex(path)
+    if raw is None:
+        return None, err
+    return raw.decode("utf-8", errors="replace"), None
 
 
 def _ide_text_for(path: Path) -> str | None:
     """Текст main.js для IDE/desktop-цели: с диска или прямо из app.asar."""
     return _ide_text_for_ex(path)[0]
+
+
+def _newline_kind(raw: bytes) -> str:
+    """Какие переводы строк в файле — для диагностики CRLF-сборок."""
+    crlf = raw.count(b"\r\n")
+    lf = raw.count(b"\n") - crlf
+    cr = raw.count(b"\r") - crlf
+    if crlf and not lf and not cr:
+        return f"CRLF ({crlf})"
+    if lf and not crlf and not cr:
+        return f"LF ({lf})"
+    if cr and not crlf and not lf:
+        return f"CR ({cr})"
+    return f"mixed: CRLF={crlf} LF={lf} CR={cr}"
+
+
+def _ide_version(path: Path) -> tuple[tuple[int, ...] | None, str | None]:
+    """Версия IDE из <resources>/app/package.json (или product.json).
+
+    Нужна только для диагностики: по номеру сборки отличаем 2.34+,
+    где auth ушёл в language_server и JS-патч main.js не требуется.
+    """
+    import json
+    for base in list(path.parents)[:6]:
+        for name in ("package.json", "product.json"):
+            meta = base / name
+            if not meta.is_file():
+                continue
+            try:
+                obj = json.loads(meta.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                continue
+            v = obj.get("version")
+            if isinstance(v, str):
+                nums = tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+                return (nums or None), v
+    # Desktop держит версию в PE-ресурсах exe (package.json внутри asar).
+    for base in list(path.parents)[:6]:
+        for exe in (base / "Antigravity.exe",
+                    base / "resources" / "bin" / "language_server.exe"):
+            v = _pe_product_version(exe)
+            if v:
+                return v[:3], ".".join(str(x) for x in v[:3])
+    return None, None
+
+
+def _ide_gate_hint(path: Path, raw: bytes) -> str:
+    """Человекочитаемая подсказка вместо голого ide-gate-missing."""
+    sites = len(list(re.finditer(rb"\.isGoogleInternal", raw)))
+    modular = (b"./languageServer" in raw and b"./ipcHandlers" in raw)
+    nums, ver = _ide_version(path)
+    bits = [f"переводы строк: {_newline_kind(raw)}",
+            f".isGoogleInternal: {sites}"]
+    if modular:
+        bits.append("модульный шелл (languageServer/ipcHandlers)")
+    if nums and nums >= (2, 34):
+        bits.append(f"сборка {ver or '.'.join(map(str, nums))}: "
+                    "auth в language_server — JS-патч не нужен, "
+                    "запусти unlock manager/cli")
+    elif nums:
+        bits.append(f"сборка {ver}: обнови патчер или запусти `learn ide`")
+    else:
+        bits.append("обнови патчер (старые версии не понимают CRLF в main.js) "
+                    "или запусти `learn ide`")
+    return "; ".join(bits)
 
 
 def _pe_product_version(path: Path):
@@ -1538,15 +1624,16 @@ def _is_desktop_target(path: Path) -> bool:
 def scan_ide(path: Path):
     if not path.exists() and path.suffix != ".asar":
         return ("not-found", {}, {})
-    text, err = _ide_text_for_ex(path)
-    if text is None:
+    raw, err = _ide_bytes_for_ex(path)
+    if raw is None:
         if path.suffix == ".asar" and _desktop_is_new_arch(path):
             return ("new-arch", {"ide": ("new-arch", None)}, {})
         return ("not-found", {}, {})
-    if _is_desktop_target(path) and is_new_desktop_architecture(text):
+    if _is_desktop_target(path) and is_new_desktop_architecture(
+            raw.decode("utf-8", errors="replace")):
         return ("new-arch", {"ide": ("new-arch", None)}, {})
-    o = list(IDE_STOCK_RE.finditer(text))
-    p = list(IDE_PATCHED_RE.finditer(text))
+    o = list(IDE_STOCK_BRE.finditer(raw))
+    p = list(IDE_PATCHED_BRE.finditer(raw))
     if o and p:
         return ("partial-stock+patched", {}, {})
     if o and not p:
@@ -2001,8 +2088,8 @@ def do_patch_ide(target_path: Path) -> str:
         # Desktop в app.asar: читаем dist/main.js прямо из архива. Новая
         # архитектура — JS-патч не нужен, бинарь уже патчится отдельно.
         # Старая — распаковываем (Electron предпочтёт каталог) и патчим.
-        text, rerr = _ide_text_for_ex(target_path)
-        if text is None:
+        raw, rerr = _ide_bytes_for_ex(target_path)
+        if raw is None:
             if rerr == "locked":
                 return "locked: close Antigravity first (app.asar is busy), then retry"
             if _desktop_is_new_arch(target_path):
@@ -2013,7 +2100,7 @@ def do_patch_ide(target_path: Path) -> str:
             if rerr and rerr not in ("entry-missing", "missing"):
                 return f"read-error: {rerr}"
             return "pattern-not-found:asar-mainjs-missing"
-        if is_new_desktop_architecture(text):
+        if is_new_desktop_architecture(raw.decode("utf-8", errors="replace")):
             return ("new-arch: auth в language_server — JS-патч не нужен, "
                     "запусти unlock manager/cli")
         app_dir = target_path.parent / "app"
@@ -2030,19 +2117,22 @@ def do_patch_ide(target_path: Path) -> str:
             if p.is_file():
                 return do_patch_ide(p)
         return "pattern-not-found:asar-extract-no-mainjs"
-    try:
-        text = target_path.read_text(encoding="utf-8")
-    except OSError as e:
-        return f"read-error: {e}"
-    if _is_desktop_target(target_path) and is_new_desktop_architecture(text):
+    raw, rerr = _ide_bytes_for_ex(target_path)
+    if raw is None:
+        return f"read-error: {rerr}"
+    if _is_desktop_target(target_path) and is_new_desktop_architecture(
+            raw.decode("utf-8", errors="replace")):
         return ("new-arch: auth в language_server — JS-патч не нужен, "
                 "запусти unlock manager/cli")
-    o = list(IDE_STOCK_RE.finditer(text))
-    p = list(IDE_PATCHED_RE.finditer(text))
+    o = list(IDE_STOCK_BRE.finditer(raw))
+    p = list(IDE_PATCHED_BRE.finditer(raw))
     if p and not o:
         return _already_patched(target_path)
     if not o:
-        return "pattern-not-found:ide-gate-missing"
+        # CRLF сам по себе не проблема (байтовый regex понимает \r\n),
+        # поэтому показываем, что именно не совпало, и версию сборки.
+        return ("pattern-not-found:ide-gate-missing "
+                f"({_ide_gate_hint(target_path, raw)})")
     if len(o) != 1:
         return f"pattern-not-found:ide-gate-count={len(o)}-refusing"
     if _locked_win(target_path):
@@ -2050,8 +2140,11 @@ def do_patch_ide(target_path: Path) -> str:
     err = _ensure_backup(target_path)
     if err:
         return err
-    new = IDE_STOCK_RE.sub(lambda m: m.group(1) + "true", text, count=1)
-    werr = _mac_write(target_path, new.encode("utf-8"))
+    # Меняем только найденный гейт: остальные байты (включая CRLF и
+    # строковые литералы) остаются нетронутыми.
+    m = o[0]
+    new = raw[:m.start()] + m.group(1) + b"true" + raw[m.end():]
+    werr = _mac_write(target_path, new)
     if werr:
         return werr
     for c in _ide_cache_dirs():
@@ -2207,6 +2300,13 @@ def cmd_status(explicit: str | None = None):
                 # никогда — работает только rename-гейт (архитектуронезависимый).
                 print("    (байтовые гейты x64 на arm64 не применимы; "
                       "работает rename-гейт)")
+        if name == "ide":
+            raw, _err = _ide_bytes_for_ex(p)
+            _nums, ver = _ide_version(p)
+            print(f"  версия: {ver or '?'}  newlines: "
+                  f"{_newline_kind(raw) if raw is not None else '?'}")
+            if st == "unknown" and raw is not None:
+                print(f"  [!] гейт не найден: {_ide_gate_hint(p, raw)}")
         print(f"  размер: {human_size(size)}  бэкап: {'есть' if bp.exists() else 'нет'}")
     print()
     print("Подсказка: клиентский патч недостаточен без DNS с подменой гео.")
@@ -2469,6 +2569,19 @@ def cmd_doctor() -> int:
         if st != "patched":
             print("  [!] не пропатчен — сначала: agy-unlock-analog unlock all")
             rc = 1
+    ip = t.get("ide")
+    if ip is None:
+        print("  ide: не найден (это ок, если установлен только desktop)")
+    else:
+        ist = scan_ide(ip)[0]
+        _nums, ver = _ide_version(ip)
+        raw, _err = _ide_bytes_for_ex(ip)
+        print(f"  ide: {ist}  версия: {ver or '?'}  "
+              f"newlines: {_newline_kind(raw) if raw is not None else '?'}")
+        if ist == "unknown" and raw is not None:
+            print(f"  [!] {_ide_gate_hint(ip, raw)}")
+        elif ist == "unpatched":
+            print("  [!] IDE не пропатчен — сначала: agy-unlock-analog unlock ide")
 
     print("\n[2/3] лог language_server")
     logs = _ls_log_paths()
