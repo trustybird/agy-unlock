@@ -489,17 +489,112 @@ def asar_restore(asar: Path) -> str:
 RENAME_FROM = b"ineligible"
 RENAME_TO = b"inexigible"
 
+# Контекстные анкеры для проверки, что "ineligible" — это protobuf/Go-поле,
+# а не случайная строка. Ищем в окне ±512 байт вокруг вхождения.
+# ВАЖНО: не используем подстроки самого слова (eligible, ineligible, Ineligible),
+# иначе вхождение найдёт само себя.
+# Также исключаем обычные английские слова (service, field, message, type, etc.)
+# которые встречаются в любом тексте. Оставляем только явно технические термины.
+_RENAME_CONTEXT_ANCHORS = (
+    b"protobuf",      # в Go struct tags: protobuf:"...name=ineligible..."
+    b"google",        # google.api, google.rpc — типичные protobuf-пакеты
+    b"descriptor",    # protobuf descriptor
+    b"uint32",        # тип поля
+    b"int32",         # тип поля
+    b"bytes",         # тип поля
+    b"enum",          # enum type
+    b"optional",      # optional field
+    b"repeated",      # repeated field
+    b"required",      # required field (proto2)
+    b"oneof",         # oneof field
+    b"map<",          # map field
+    b"varint",        # wire type
+    b"fixed32",       # wire type
+    b"fixed64",       # wire type
+    b"zigzag",        # zigzag encoding
+    b"protoc",        # protoc compiler
+    b"grpc",          # gRPC
+    b"rpc",           # rpc method
+    b"stream",        # streaming
+    b"wiretype",      # wire type
+    b"packed",        # packed field
+    b"deprecated",    # deprecated field
+)
+
+
+def _is_disallowed_rename_adjacent(b: int) -> bool:
+    """True, если байт может быть частью идентификатора (не разделитель)."""
+    # допускаем: буквы, цифры, подчёркивание — это продолжение идентификатора
+    return (0x30 <= b <= 0x39) or (0x41 <= b <= 0x5A) or (0x61 <= b <= 0x7A) or b == 0x5F
+
+
+def _filter_rename_offsets(data: bytes, raw_offsets: list[int]) -> list[int]:
+    """Фильтрует оффсеты rename-гейта: оставляет только те, где вокруг есть protobuf/Go-анкеры."""
+    if not raw_offsets:
+        return []
+    pattern_len = len(RENAME_FROM)
+    file_len = len(data)
+    win_size = 512
+    accepted = []
+    seen = set()
+    for pos in raw_offsets:
+        if pos < 0 or pos + pattern_len > file_len:
+            continue
+        # Проверяем соседние байты: вхождение должно быть целым словом
+        if pos > 0:
+            b_prev = data[pos - 1]
+            if _is_disallowed_rename_adjacent(b_prev):
+                continue
+        if pos + pattern_len < file_len:
+            b_next = data[pos + pattern_len]
+            if _is_disallowed_rename_adjacent(b_next):
+                continue
+        # Окно контекста ±512 байт
+        win_start = max(0, pos - win_size)
+        win_end = min(file_len, pos + pattern_len + win_size)
+        window = data[win_start:win_end]
+        # Ищем хоть один контекстный анкер
+        has_anchor = False
+        for anchor in _RENAME_CONTEXT_ANCHORS:
+            if anchor in window:
+                has_anchor = True
+                break
+        if has_anchor:
+            if pos not in seen:
+                seen.add(pos)
+                accepted.append(pos)
+    return accepted
+
+
+def _scan_rename_offsets(data: bytes) -> list[int]:
+    """Находит все вхождения RENAME_FROM в данных."""
+    offsets = []
+    start = 0
+    pattern = RENAME_FROM
+    while True:
+        idx = data.find(pattern, start)
+        if idx == -1:
+            break
+        offsets.append(idx)
+        start = idx + 1
+    return offsets
+
 
 def rename_state(data: bytes) -> tuple[str, int]:
     """('patched'|'unpatched'|'partial'|'unknown', сколько вхождений).
 
     unknown = ни того, ни другого слова: сборка, где поле переехало или
-    названо иначе. Для байтовых гейтов это не приговор — считаем N/A."""
-    n_from = data.count(RENAME_FROM)
+    названо иначе. Для байтовых гейтов это не приговор — считаем N/A.
+
+    Учитываем только контекстно-подтверждённые вхождения."""
+    raw_from = _scan_rename_offsets(data)
+    raw_to = _scan_rename_offsets(data.replace(RENAME_FROM, RENAME_TO))  # грубая оценка
+    # Точнее: ищем inexigible напрямую
     n_to = data.count(RENAME_TO)
+    # Фильтруем вхождения ineligible
+    filtered_from = _filter_rename_offsets(data, raw_from)
+    n_from = len(filtered_from)
     if n_from and n_to:
-        # оба слова: чужой/частичный патч. "inexigible" не содержит
-        # "ineligible", так что replace_all доведёт до полного rename.
         return ("partial", n_from + n_to)
     if n_to:
         return ("patched", n_to)
@@ -509,8 +604,15 @@ def rename_state(data: bytes) -> tuple[str, int]:
 
 
 def _apply_rename(data: bytes) -> tuple[bytes, int]:
-    new = data.replace(RENAME_FROM, RENAME_TO)
-    return new, data.count(RENAME_FROM)
+    # Заменяем только контекстно-подтверждённые вхождения
+    raw_offsets = _scan_rename_offsets(data)
+    filtered = _filter_rename_offsets(data, raw_offsets)
+    if not filtered:
+        return data, 0
+    ba = bytearray(data)
+    for off in filtered:
+        ba[off:off + len(RENAME_FROM)] = RENAME_TO
+    return bytes(ba), len(filtered)
 
 
 # --------------------------------------- signature packs + learn ---
