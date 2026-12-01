@@ -712,18 +712,24 @@ def cmd_learn(sel: str, explicit: str | None, apply: bool, auto: bool):
     for kind, path in targets.items():
         print(f"[*] learn {kind}: {path}")
         if kind == "ide":
-            text = _ide_text_for(path)
-            if text is None:
-                print("    read-error: main.js не прочитан (asar без dist/main.js?)")
+            # Используем тот же байтовый regex, что и реальный патчер
+            raw, err = _ide_bytes_for_ex(path)
+            if raw is None:
+                print(f"    read-error: {err}")
                 rc = 1
                 continue
-            sites = [(m.start(), m.group(0)[-60:]) for m in
-                     re.finditer(r"\.isGoogleInternal", text)]
-            print(f"    сайтов .isGoogleInternal: {len(sites)}")
-            for i, (off, tail) in enumerate(sites[:10]):
-                ctx = text[max(0, off - 80):off + 20].replace("\n", " ")
-                print(f"    [{i}] @{off}: ...{ctx[-100:]}")
-            if len(sites) != 1:
+            # IDE_STOCK_BRE — это байтовый паттерн: resetIsTierGCPTos()[ws][,;][ws](this|X.y...).isGoogleInternal
+            matches = list(IDE_STOCK_BRE.finditer(raw))
+            if not matches:
+                print("    гейт не найден (pattern-not-found:ide-gate-missing)")
+                print(f"    {_ide_gate_hint(path, raw)}")
+                rc = 1
+                continue
+            print(f"    найдено гейтов: {len(matches)}")
+            for i, m in enumerate(matches[:10]):
+                ctx = raw[max(0, m.start() - 80):m.end() + 20].decode("utf-8", errors="replace").replace("\n", " ")
+                print(f"    [{i}] @{m.start()}: ...{ctx[-100:]}")
+            if len(matches) != 1:
                 print("    [!] вхождений != 1 — авто-патч отказан, выбери вручную")
                 rc = 1
                 continue
