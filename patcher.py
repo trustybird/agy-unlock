@@ -489,8 +489,25 @@ def asar_restore(asar: Path) -> str:
 RENAME_FROM = b"ineligible"
 RENAME_TO = b"inexigible"
 
-# Контекстные анкеры для проверки, что "ineligible" — это protobuf/Go-поле,
-# а не случайная строка. Ищем в окне ±512 байт вокруг вхождения.
+# Структурные контексты: байты, которые в бинаре стоят непосредственно перед
+# именем protobuf-поля. Это точный признак, он не зависит от того, какие
+# строки случайно оказались рядом. В сборке 2.38.0 одно и то же поле даёт
+# три вхождения: name и json_name в дескрипторе + тег структуры Go.
+# Два первых — тег с байтом длины (слово всегда 10 байт), границы строки
+# заданы точно; поэтому после неё может стоять любой байт следующего тега,
+# включая похожий на букву или цифру (0x52 = 'R', 0x32 = '2').
+_RENAME_DESC_KINDS = ("proto-name", "proto-json")
+_RENAME_STRUCT_PREFIXES = (
+    (b"\x0a\x0a", "proto-name"),    # FieldDescriptorProto.name: тег 1, длина 10
+    (b"\x52\x0a", "proto-json"),    # FieldDescriptorProto.json_name: тег 10, длина 10
+    (b"name=", "go-tag"),           # protobuf:"...,name=ineligible,proto3"
+    (b"json=", "go-tag"),           # то же с явно заданным json-именем
+    (b'json:"', "go-json-tag"),     # json:"ineligible,omitempty"
+)
+
+# Запасной путь (эвристика): анкеры для проверки, что "ineligible" — это
+# protobuf/Go-поле, а не случайная строка. Ищем в окне ±512 байт вокруг
+# вхождения, у которого нет структурного признака.
 # ВАЖНО: не используем подстроки самого слова (eligible, ineligible, Ineligible),
 # иначе вхождение найдёт само себя.
 # Также исключаем обычные английские слова (service, field, message, type, etc.)
@@ -528,8 +545,27 @@ def _is_disallowed_rename_adjacent(b: int) -> bool:
     return (0x30 <= b <= 0x39) or (0x41 <= b <= 0x5A) or (0x61 <= b <= 0x7A) or b == 0x5F
 
 
+def _rename_struct_kind(data: bytes, pos: int) -> str:
+    """Структурный контекст вхождения ('proto-name', 'go-tag', ...) или ''."""
+    for prefix, kind in _RENAME_STRUCT_PREFIXES:
+        start = pos - len(prefix)
+        if start >= 0 and data[start:pos] == prefix:
+            return kind
+    return ""
+
+
 def _filter_rename_offsets(data: bytes, raw_offsets: list[int]) -> list[int]:
-    """Фильтрует оффсеты rename-гейта: оставляет только те, где вокруг есть protobuf/Go-анкеры."""
+    """Оставляет только вхождения, где `ineligible` — имя protobuf-поля.
+
+    Слово должно быть целым. Дальше два независимых пути, достаточно любого:
+    - структурный: перед словом стоит тег дескриптора или тег структуры Go
+      (см. _RENAME_STRUCT_PREFIXES);
+    - эвристика: в окне ±512 байт есть технический анкер.
+
+    Одна эвристика ненадёжна: в Go-бинаре строки лежат вперемешку, и в 2.38.0
+    оба вхождения дескриптора проходили только из-за случайно соседившегося
+    `verification_required`. Исчезнет такой сосед в новой сборке — и гейт
+    молча перестанет применяться."""
     if not raw_offsets:
         return []
     pattern_len = len(RENAME_FROM)
@@ -540,29 +576,29 @@ def _filter_rename_offsets(data: bytes, raw_offsets: list[int]) -> list[int]:
     for pos in raw_offsets:
         if pos < 0 or pos + pattern_len > file_len:
             continue
-        # Проверяем соседние байты: вхождение должно быть целым словом
-        if pos > 0:
-            b_prev = data[pos - 1]
-            if _is_disallowed_rename_adjacent(b_prev):
-                continue
-        if pos + pattern_len < file_len:
-            b_next = data[pos + pattern_len]
-            if _is_disallowed_rename_adjacent(b_next):
-                continue
-        # Окно контекста ±512 байт
-        win_start = max(0, pos - win_size)
-        win_end = min(file_len, pos + pattern_len + win_size)
-        window = data[win_start:win_end]
-        # Ищем хоть один контекстный анкер
-        has_anchor = False
-        for anchor in _RENAME_CONTEXT_ANCHORS:
-            if anchor in window:
-                has_anchor = True
-                break
-        if has_anchor:
-            if pos not in seen:
-                seen.add(pos)
-                accepted.append(pos)
+        next_is_ident = (pos + pattern_len < file_len
+                         and _is_disallowed_rename_adjacent(data[pos + pattern_len]))
+        kind = _rename_struct_kind(data, pos)
+        if kind in _RENAME_DESC_KINDS:
+            # границы строки заданы байтом длины, за ней — уже следующий тег
+            ok = True
+        elif kind:
+            # в теге Go значение кончается запятой или кавычкой:
+            # name=ineligible_tiers — другое поле, его не трогаем
+            ok = not next_is_ident
+        else:
+            # вхождение должно быть целым словом
+            prev_is_ident = pos > 0 and _is_disallowed_rename_adjacent(data[pos - 1])
+            ok = False
+            if not prev_is_ident and not next_is_ident:
+                # Окно контекста ±512 байт: ищем хоть один технический анкер
+                win_start = max(0, pos - win_size)
+                win_end = min(file_len, pos + pattern_len + win_size)
+                window = data[win_start:win_end]
+                ok = any(anchor in window for anchor in _RENAME_CONTEXT_ANCHORS)
+        if ok and pos not in seen:
+            seen.add(pos)
+            accepted.append(pos)
     return accepted
 
 
@@ -588,8 +624,6 @@ def rename_state(data: bytes) -> tuple[str, int]:
 
     Учитываем только контекстно-подтверждённые вхождения."""
     raw_from = _scan_rename_offsets(data)
-    raw_to = _scan_rename_offsets(data.replace(RENAME_FROM, RENAME_TO))  # грубая оценка
-    # Точнее: ищем inexigible напрямую
     n_to = data.count(RENAME_TO)
     # Фильтруем вхождения ineligible
     filtered_from = _filter_rename_offsets(data, raw_from)
