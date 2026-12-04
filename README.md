@@ -14,10 +14,11 @@
     eligibility-экран, CLI v1/v2, ARM64);
   - **rename-гейт** (подход [confeden/Antigravity](https://github.com/confeden/Antigravity),
     без копирования кода) — переименование protobuf-поля `ineligible` →
-    `inexigible` одинаковой длины по всему файлу. Не зависит от раскладки
-    кода и архитектуры, поэтому выручает на сборках, где байтовые гейты
-    не совпали. Если байтовые гейты не нашлись, а rename применился —
-    разблокировка засчитывается.
+    `inexigible` одинаковой длины. Меняются только настоящие имена поля —
+    в дескрипторе и в теге структуры Go; случайные строки с таким словом
+    не трогаются. Не зависит от раскладки кода и архитектуры, поэтому
+    выручает на сборках, где байтовые гейты не совпали. Если байтовые
+    гейты не нашлись, а rename применился — разблокировка засчитывается.
 - Desktop ≥ 2.4 (модульный шелл, auth переехал в language_server):
   определяется автоматически — JS-патч не применяется, достаточно патча
   бинарей.
@@ -170,7 +171,7 @@ agy-unlock-analog unlock ide
   репозитории такого кода нет. Поставьте свежую версию отсюда:
   `irm https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.ps1 | iex`.
 
-Регресс-тесты обработчика CRLF: `python -m unittest discover -s tests -v`.
+Регресс-тесты (обработчик CRLF и rename-гейт): `python -m unittest discover -s tests -v`.
 
 Проверить состояние одной командой:
 
@@ -181,5 +182,6 @@ agy-unlock-analog doctor
 
 ## Готовый exe (без Python)
 
-Последняя сборка: https://github.com/trustybird/agy-unlock/releases —
-файл `agy-unlock_v2.2.6.exe`. Скачай и запусти, меню всё покажет.
+Последняя сборка: https://github.com/trustybird/agy-unlock/releases/latest —
+файл `agy-unlock-analog.exe` (в старых релизах он называется
+`agy-unlock_vX.Y.Z.exe`). Скачай и запусти, меню всё покажет.
