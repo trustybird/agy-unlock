@@ -24,6 +24,10 @@ agy-unlock-analog v2 — открытый аналог Antigravity Unlock.
     orig    80 78 08 00 74 . 48 8B . 24 . 48 89 . 60
     patched C6 40 08 01 90 90 + тот же хвост
     fix     C6 40 08 01 90 90 @+0  (mov byte[rax+8],1; nop nop)
+- MGR_X64_AUTH_V2 (hasValidAuth, language_server 2.40): тот же cmp+je,
+  но компилятор разнёс стек — mov rdx,[rsp+disp32] (48 8B 94 24 ....)
+  вместо [rsp+disp8], хвост 48 89 50 60. Сигнатура v1 в 2.40 не матчится
+  (0 вхождений в чистом бинаре); фикс первых 6 байт тот же.
 - MGR_X64_ELIG (eligibility screen, xbox_dns/175, реверс 2.21.1):
     7F 0D 0F 1F 40 00 48 85 C0 0F 85 ?? ?? ?? ?? 4C 8B 94 24 98 ..
     4D 85 D2 74 06 4D 8B 52 08 EB 04 45 31 D2 90 4D 85 D2 75 ??
@@ -163,6 +167,15 @@ MGR_X64_AUTH = Gate(
     rb"\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60",
     [(0, b"\xc6\x40\x08\x01\x90\x90")],
     desc="hasValidAuth=true (manager x64)",
+    arch="x64",
+)
+
+# -- manager x64 hasValidAuth, раскладка 2.40: длинный disp32 spill хвоста --
+MGR_X64_AUTH_V2 = Gate(
+    rb"\x80\x78\x08\x00\x74.\x48\x8b\x94\x24....\x48\x89\x50\x60",
+    rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24....\x48\x89\x50\x60",
+    [(0, b"\xc6\x40\x08\x01\x90\x90")],
+    desc="hasValidAuth=true (manager x64 v2)",
     arch="x64",
 )
 
@@ -1067,10 +1080,16 @@ def resolve_manager_gates(data: bytes, ranges, arch):
         except SigAmbiguous as e:
             out["auth"] = (f"ambiguous:{e}", None, "strict")
         except SigError:
-            r = _resolve_by_template(data, ranges, "mgr_x64_auth", learn_enum_mgr_auth)
-            if r:
-                off, via = r
-                out["auth"] = (_state_at_template(data, off, "mgr_x64_auth"), off, via)
+            try:
+                st, off = MGR_X64_AUTH_V2.state(data, ranges)
+                out["auth"] = (st, off, "strict-v2")
+            except SigAmbiguous as e:
+                out["auth"] = (f"ambiguous:{e}", None, "strict-v2")
+            except SigError:
+                r = _resolve_by_template(data, ranges, "mgr_x64_auth", learn_enum_mgr_auth)
+                if r:
+                    off, via = r
+                    out["auth"] = (_state_at_template(data, off, "mgr_x64_auth"), off, via)
         try:
             st, off, layout = ELIG_GATE.state(data, ranges)
             out["elig"] = (st, off, "strict-" + layout)
