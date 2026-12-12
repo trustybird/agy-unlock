@@ -80,7 +80,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "2.2.9-analog"
+VERSION = "2.3.0-analog"
 TOOL_NAME = "agy-unlock-analog"
 SIGPACK_FORMAT = 1
 
