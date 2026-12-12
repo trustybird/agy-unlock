@@ -3,9 +3,12 @@
 Запуск: python -m unittest discover -s tests -v
 """
 import importlib.util
+import json
+import os
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 _PATCHER = pathlib.Path(__file__).resolve().parents[1] / "patcher.py"
 _spec = importlib.util.spec_from_file_location("patcher", _PATCHER)
@@ -42,6 +45,124 @@ class UpdateDueTests(unittest.TestCase):
 
     def test_stale_due(self):
         self.assertTrue(p._update_due({"last_check": self.NOW - 90000}, self.NOW))
+
+
+class _FakeResp:
+    def __init__(self, data):
+        self._data = data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self._data
+
+
+def _release(tag="v9.9.9"):
+    return {
+        "tag_name": tag,
+        "assets": [{
+            "name": "agy-unlock-analog.exe",
+            "browser_download_url": "https://example.invalid/agy-unlock-analog.exe",
+            "digest": "sha256:" + "ab" * 32,
+        }],
+    }
+
+
+def _opener(payload=None, exc=None):
+    calls = []
+
+    def open_(req, timeout=None):
+        calls.append(req)
+        if exc is not None:
+            raise exc
+        return _FakeResp(json.dumps(payload).encode("utf-8"))
+
+    open_.calls = calls
+    return open_
+
+
+class FetchLatestTests(unittest.TestCase):
+    def test_parses_release_json(self):
+        rel = _release()
+        op = _opener(rel)
+        got = p._fetch_latest_release(_open=op)
+        self.assertEqual(got, rel)
+        self.assertIn("api.github.com/repos/trustybird/agy-unlock/releases/latest",
+                      op.calls[0].full_url)
+
+    def test_opener_error_returns_none(self):
+        self.assertIsNone(p._fetch_latest_release(_open=_opener(exc=OSError("down"))))
+
+    def test_garbage_returns_none(self):
+        def bad(req, timeout=None):
+            return _FakeResp(b"not json")
+        self.assertIsNone(p._fetch_latest_release(_open=bad))
+
+
+class ReleaseAssetTests(unittest.TestCase):
+    def test_found(self):
+        asset = p._release_asset(_release(), "agy-unlock-analog.exe")
+        self.assertEqual(asset["name"], "agy-unlock-analog.exe")
+
+    def test_missing(self):
+        self.assertIsNone(p._release_asset(_release(), "nope.exe"))
+        self.assertIsNone(p._release_asset({}, "agy-unlock-analog.exe"))
+
+
+class AutoupdateCheckTests(unittest.TestCase):
+    NOW = 1_700_000_000.0
+
+    def _check(self, release=None, state=None, exc=None, env=None):
+        op = _opener(release, exc=exc)
+        install = mock.Mock(return_value=True)
+        with mock.patch.object(p, "_update_state_load", return_value=state or {}), \
+                mock.patch.object(p, "_update_state_stamp"), \
+                mock.patch.object(p, "_install_update", install), \
+                mock.patch.dict(os.environ, env or {}, clear=False):
+            if env is None:
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    result = p.autoupdate_check(_open=op, _now=self.NOW)
+            else:
+                result = p.autoupdate_check(_open=op, _now=self.NOW)
+        return result, op, install
+
+    def test_env_optout_skips(self):
+        result, op, install = self._check(env={p.UPDATE_ENV: "1"})
+        self.assertEqual(result, "skipped")
+        self.assertEqual(op.calls, [])
+        install.assert_not_called()
+
+    def test_throttle_skips(self):
+        result, op, install = self._check(
+            state={"last_check": self.NOW - 100})
+        self.assertEqual(result, "skipped")
+        self.assertEqual(op.calls, [])
+
+    def test_fetch_error(self):
+        result, _, install = self._check(exc=OSError("down"))
+        self.assertEqual(result, "error")
+        install.assert_not_called()
+
+    def test_older_release_up_to_date_no_install(self):
+        result, _, install = self._check(release=_release("v0.0.1"))
+        self.assertEqual(result, "up-to-date")
+        install.assert_not_called()
+
+    def test_newer_delegates_to_install(self):
+        result, _, install = self._check(release=_release("v9.9.9"))
+        self.assertEqual(result, "updated v9.9.9")
+        install.assert_called_once()
+
+    def test_newer_install_failure_is_error(self):
+        op = _opener(_release("v9.9.9"))
+        with mock.patch.object(p, "_update_state_load", return_value={}), \
+                mock.patch.object(p, "_update_state_stamp"), \
+                mock.patch.object(p, "_install_update", return_value=False):
+            self.assertEqual(p.autoupdate_check(_open=op, _now=self.NOW), "error")
 
 
 if __name__ == "__main__":

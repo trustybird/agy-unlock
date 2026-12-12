@@ -71,6 +71,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -78,6 +79,7 @@ import socket
 import struct
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 VERSION = "2.3.0-analog"
@@ -3267,6 +3269,75 @@ def _update_due(state, now) -> bool:
     except (TypeError, ValueError):
         return True
     return now - last >= UPDATE_CHECK_INTERVAL
+
+
+def _update_state_load() -> dict:
+    try:
+        pth = _state_path("autoupdate.json")
+        if pth.exists():
+            d = json.loads(pth.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {}
+
+
+def _update_state_stamp(now) -> None:
+    try:
+        pth = _state_path("autoupdate.json")
+        pth.parent.mkdir(parents=True, exist_ok=True)
+        pth.write_text(json.dumps({"last_check": now}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _fetch_latest_release(timeout=5, _open=None):
+    url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": TOOL_NAME,
+        "Accept": "application/vnd.github+json",
+    })
+    opener = _open or urllib.request.urlopen
+    try:
+        with opener(req, timeout=timeout) as resp:
+            data = resp.read()
+        rel = json.loads(data.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(rel, dict) or not rel.get("tag_name"):
+        return None
+    return rel
+
+
+def _release_asset(release, name):
+    if not isinstance(release, dict):
+        return None
+    for a in release.get("assets") or []:
+        if isinstance(a, dict) and a.get("name") == name:
+            return a
+    return None
+
+
+def _install_update(release) -> bool:
+    return False
+
+
+def autoupdate_check(force=False, _open=None, _now=None) -> str:
+    env = os.environ.get(UPDATE_ENV, "")
+    if env and env != "0":
+        return "skipped"
+    now = time.time() if _now is None else _now
+    if not force and not _update_due(_update_state_load(), now):
+        return "skipped"
+    release = _fetch_latest_release(_open=_open)
+    if not release:
+        return "error"
+    _update_state_stamp(now)
+    tag = release.get("tag_name") or ""
+    if not _is_newer(tag, VERSION):
+        return "up-to-date"
+    return f"updated {tag}" if _install_update(release) else "error"
 
 
 def main(argv=None):
