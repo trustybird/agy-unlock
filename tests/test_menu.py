@@ -160,5 +160,13 @@ class LaunchErrorLoggingTests(unittest.TestCase):
             self.assertIn("not found", launch_log.read_text(encoding="utf-8"))
 
 
+class BannerTests(unittest.TestCase):
+    def test_banner_shows_patcher_version(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            p._banner()
+        self.assertIn(f"{p.TOOL_NAME} {p.VERSION}", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

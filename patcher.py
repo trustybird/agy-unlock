@@ -3068,6 +3068,7 @@ def _kv(label: str, value: str, color: str = ""):
 def _banner():
     print(_c("Region bypass for Antigravity", "green", "bold"))
     print(_c("Clean - No keys - No telemetry", "green"))
+    print(_c(f"{TOOL_NAME} {VERSION}", "white"))
     print("+------------------------------+-------------------------------------+")
     print("| " + _c("Repo", "yellow") + "    " +
           _c("github.com/trustybird/agy-unlock", "white") + "          |")
