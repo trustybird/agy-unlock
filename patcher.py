@@ -83,7 +83,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.3.0-analog"
+VERSION = "2.4.0-analog"
 TOOL_NAME = "agy-unlock-analog"
 SIGPACK_FORMAT = 1
 
