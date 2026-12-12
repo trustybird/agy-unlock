@@ -4,12 +4,14 @@
 """
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 _PATCHER = pathlib.Path(__file__).resolve().parents[1] / "patcher.py"
@@ -52,6 +54,7 @@ class UpdateDueTests(unittest.TestCase):
 class _FakeResp:
     def __init__(self, data):
         self._data = data
+        self._pos = 0
 
     def __enter__(self):
         return self
@@ -59,8 +62,14 @@ class _FakeResp:
     def __exit__(self, *a):
         return False
 
-    def read(self):
-        return self._data
+    def read(self, n=-1):
+        if n is None or n < 0:
+            chunk = self._data[self._pos:]
+            self._pos = len(self._data)
+            return chunk
+        chunk = self._data[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
 
 
 def _release(tag="v9.9.9"):
@@ -78,7 +87,7 @@ def _opener(payload=None, exc=None):
     calls = []
 
     def open_(req, timeout=None):
-        calls.append(req)
+        calls.append((req, timeout))
         if exc is not None:
             raise exc
         return _FakeResp(json.dumps(payload).encode("utf-8"))
@@ -94,7 +103,8 @@ class FetchLatestTests(unittest.TestCase):
         got = p._fetch_latest_release(_open=op)
         self.assertEqual(got, rel)
         self.assertIn("api.github.com/repos/trustybird/agy-unlock/releases/latest",
-                      op.calls[0].full_url)
+                      op.calls[0][0].full_url)
+        self.assertEqual(op.calls[0][1], 5)  # timeout доходит до opener
 
     def test_opener_error_returns_none(self):
         self.assertIsNone(p._fetch_latest_release(_open=_opener(exc=OSError("down"))))
@@ -270,6 +280,100 @@ class ForcedInstallTests(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), payload)
             bak = dest.with_name(dest.name + ".bak")
             self.assertEqual(bak.read_bytes(), b"OLD\n")
+
+
+class ReadDeadlineTests(unittest.TestCase):
+    def test_chunks_joined(self):
+        resp = _FakeResp(b"abcdef")
+        self.assertEqual(p._read_with_deadline(resp, 5), b"abcdef")
+
+    def test_endless_stream_times_out(self):
+        class Endless:
+            def read(self, n=-1):
+                return b"x"
+        with self.assertRaises(TimeoutError):
+            p._read_with_deadline(Endless(), 0.05)
+
+
+class StampOnAttemptTests(unittest.TestCase):
+    def test_fetch_error_still_stamps(self):
+        op = _opener(exc=OSError("down"))
+        with mock.patch.object(p, "_update_state_load", return_value={}), \
+                mock.patch.object(p, "_update_state_stamp") as stamp:
+            r = p.autoupdate_check(_open=op, _now=1700000000.0)
+        self.assertEqual(r, "error")
+        stamp.assert_called_once_with(1700000000.0)
+
+
+class FrozenInstallTests(unittest.TestCase):
+    def _install(self, td, release, payload):
+        dest = pathlib.Path(td) / "agy-unlock-analog.exe"
+        dest.write_bytes(b"OLD")
+        calls = []
+
+        def op(req, timeout=None):
+            calls.append(req)
+            return _FakeResp(payload)
+
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(p, "_self_path", return_value=dest):
+            ok = p._install_update(release, _open=op)
+        return ok, dest, calls
+
+    def _rel(self, digest):
+        asset = {"name": "agy-unlock-analog.exe",
+                 "browser_download_url": "https://example.invalid/x.exe"}
+        if digest is not None:
+            asset["digest"] = digest
+        return {"tag_name": "v9.9.9", "assets": [asset]}
+
+    def test_no_digest_refused_before_download(self):
+        with tempfile.TemporaryDirectory() as td:
+            ok, dest, calls = self._install(td, self._rel(None), b"NEWEXE")
+            self.assertFalse(ok)
+            self.assertEqual(dest.read_bytes(), b"OLD")
+            self.assertEqual(calls, [])
+
+    def test_digest_mismatch_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            wrong = "sha256:" + hashlib.sha256(b"OTHER").hexdigest()
+            ok, dest, _ = self._install(td, self._rel(wrong), b"NEWEXE")
+            self.assertFalse(ok)
+            self.assertEqual(dest.read_bytes(), b"OLD")
+            self.assertEqual(list(pathlib.Path(td).glob("*.new*")), [])
+
+    def test_digest_match_installs(self):
+        with tempfile.TemporaryDirectory() as td:
+            good = "sha256:" + hashlib.sha256(b"NEWEXE").hexdigest()
+            ok, dest, _ = self._install(td, self._rel(good), b"NEWEXE")
+            self.assertTrue(ok)
+            self.assertEqual(dest.read_bytes(), b"NEWEXE")
+            self.assertEqual(dest.with_name(dest.name + ".old").read_bytes(), b"OLD")
+
+
+class ExeRestoreTests(unittest.TestCase):
+    def test_failed_second_replace_restores_original(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "agy-unlock-analog.exe"
+            dest.write_bytes(b"OLD")
+            missing = pathlib.Path(td) / "nope.exe"
+            self.assertFalse(p._install_exe_update(missing, dest))
+            self.assertEqual(dest.read_bytes(), b"OLD")
+
+
+class MainHookTests(unittest.TestCase):
+    def test_version_skips_autoupdate(self):
+        with mock.patch.object(p, "autoupdate_check") as chk, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(p.main(["version"]), 0)
+        chk.assert_not_called()
+
+    def test_status_swallows_autoupdate_error(self):
+        with mock.patch.object(p, "autoupdate_check", side_effect=RuntimeError("boom")), \
+                mock.patch.object(p, "cmd_status") as st, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(p.main(["status"]), 0)
+        st.assert_called_once()
 
 
 if __name__ == "__main__":

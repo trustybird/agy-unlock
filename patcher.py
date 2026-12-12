@@ -3247,6 +3247,7 @@ def interactive(custom=None):
 UPDATE_REPO = "trustybird/agy-unlock"
 UPDATE_CHECK_INTERVAL = 24 * 3600
 UPDATE_ENV = "AGY_UNLOCK_NO_UPDATE"
+_DOWNLOAD_TOTAL_TIMEOUT = 180
 
 
 def _ver_core(v) -> tuple:
@@ -3300,6 +3301,19 @@ def _update_state_stamp(now) -> None:
         pass
 
 
+def _read_with_deadline(resp, total) -> bytes:
+    deadline = time.monotonic() + total
+    chunks = []
+    while True:
+        if time.monotonic() > deadline:
+            raise TimeoutError("read deadline exceeded")
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _fetch_latest_release(timeout=5, _open=None):
     opener = _open or urllib.request.urlopen
     url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
@@ -3309,7 +3323,7 @@ def _fetch_latest_release(timeout=5, _open=None):
     })
     try:
         with opener(req, timeout=timeout) as resp:
-            data = resp.read()
+            data = _read_with_deadline(resp, timeout)
         rel = json.loads(data.decode("utf-8", errors="replace"))
         if isinstance(rel, dict) and rel.get("tag_name"):
             return rel
@@ -3357,9 +3371,15 @@ def _download(url, dest, timeout=30, _open=None) -> bool:
     opener = _open or urllib.request.urlopen
     try:
         req = urllib.request.Request(url, headers={"User-Agent": TOOL_NAME})
-        with opener(req, timeout=timeout) as resp:
-            data = resp.read()
-        dest.write_bytes(data)
+        with opener(req, timeout=timeout) as resp, open(dest, "wb") as fh:
+            deadline = time.monotonic() + _DOWNLOAD_TOTAL_TIMEOUT
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("download deadline exceeded")
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                fh.write(chunk)
         return True
     except Exception:
         try:
@@ -3448,12 +3468,14 @@ def _install_update(release, _open=None) -> bool:
             url = asset.get("browser_download_url") if asset else None
             if not url:
                 return False
+            digest = (asset.get("digest") or "").lower()
+            if not digest.startswith("sha256:"):
+                return False
             dest_exe = _self_path()
             tmp = dest_exe.with_name(dest_exe.name + ".new" + str(os.getpid()))
             if not _download(url, tmp, _open=opener):
                 return False
-            digest = (asset.get("digest") or "")
-            if digest.startswith("sha256:") and _sha256_file(tmp) != digest[7:].lower():
+            if _sha256_file(tmp) != digest[7:]:
                 try:
                     tmp.unlink(missing_ok=True)
                 except Exception:
@@ -3488,9 +3510,9 @@ def autoupdate_check(force=False, _open=None, _now=None) -> str:
     if not force and not _update_due(_update_state_load(), now):
         return "skipped"
     release = _fetch_latest_release(_open=_open)
+    _update_state_stamp(now)
     if not release:
         return "error"
-    _update_state_stamp(now)
     tag = release.get("tag_name") or ""
     if not _is_newer(tag, VERSION):
         return "up-to-date"
