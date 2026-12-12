@@ -85,5 +85,26 @@ class MgrAuthGateTests(unittest.TestCase):
             self.assertEqual(st, "patched")
 
 
+LOOSE_ORIG = bytes.fromhex("807808007447488b94249000000048894860")  # store [rax+60],rcx — не v1 и не v2
+LOOSE_PATCHED = FIX + LOOSE_ORIG[6:]
+
+
+class LooseAuthTests(unittest.TestCase):
+    def test_loose_unpatched_resolved_when_tail_unknown(self):
+        data = PAD + LOOSE_ORIG + PAD
+        out = p.resolve_manager_gates(data, [(0, len(data))], "x64")
+        self.assertEqual(out["auth"], ("unpatched", len(PAD), "loose"))
+
+    def test_loose_patched_detected(self):
+        data = PAD + LOOSE_PATCHED + PAD
+        out = p.resolve_manager_gates(data, [(0, len(data))], "x64")
+        self.assertEqual(out["auth"], ("patched", len(PAD), "loose"))
+
+    def test_two_candidates_not_resolved(self):
+        data = PAD + LOOSE_ORIG + PAD + LOOSE_ORIG + PAD
+        out = p.resolve_manager_gates(data, [(0, len(data))], "x64")
+        self.assertNotIn("auth", out)
+
+
 if __name__ == "__main__":
     unittest.main()

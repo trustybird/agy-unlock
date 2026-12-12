@@ -810,6 +810,24 @@ def learn_enum_mgr_auth(data: bytes, ranges):
     return out
 
 
+def _enum_auth_patched_loose(data: bytes, ranges):
+    """Кандидаты уже пропатченного AUTH (префикс фикса) с loose-хвостом learn."""
+    out = []
+    for rs, re_ in _as_ranges(ranges):
+        pos = data.find(b"\xc6\x40\x08\x01\x90\x90", rs, re_)
+        while pos != -1:
+            win = data[pos:pos + 32]
+            tail = win[6:27]
+            i1 = tail.find(b"\x48\x8b")
+            if i1 != -1 and len(tail) > i1 + 4 and tail[i1 + 3] == 0x24:
+                rest = tail[i1 + 5:]
+                i2 = rest.find(b"\x48\x89")
+                if i2 != -1 and len(rest) > i2 + 2 and (rest[i2 + 2] & 0xC7) == 0x40:
+                    out.append(pos)
+            pos = data.find(b"\xc6\x40\x08\x01\x90\x90", pos + 1, re_)
+    return out
+
+
 def learn_enum_mgr_elig(data: bytes, ranges):
     """Relaxed-кандидаты eligibility: test rax,rax ... mov r10-стек ... test r10,r10."""
     out = []
@@ -1105,6 +1123,16 @@ def resolve_manager_gates(data: bytes, ranges, arch):
                 if r:
                     off, via = r
                     out["auth"] = (_state_at_template(data, off, "mgr_x64_auth"), off, via)
+                else:
+                    # Loose-fallback (как короткий префикс у agpatch): хвост кадра
+                    # неизвестен ни v1, ни v2 — берём кандидата learn, только если он один.
+                    cands = learn_enum_mgr_auth(data, ranges)
+                    if len(cands) == 1:
+                        out["auth"] = ("unpatched", cands[0], "loose")
+                    else:
+                        pcands = _enum_auth_patched_loose(data, ranges)
+                        if len(pcands) == 1:
+                            out["auth"] = ("patched", pcands[0], "loose")
         try:
             st, off, layout = ELIG_GATE.state(data, ranges)
             out["elig"] = (st, off, "strict-" + layout)
