@@ -3190,6 +3190,8 @@ def interactive(custom=None):
         print("[5]  Antigravity IDE         from backup")
         print("[6]  Antigravity 2.0         from backup")
         print("[7]  Antigravity CLI         from backup")
+        print("--- CHECK " + "-" * 50)
+        print("[8]  DNS check (doctor)      patch, LS log and geo-DNS diagnosis")
         print()
         print("[0]  Exit                    quit the patcher")
         print(_c("Tip: patches are reversible - use RESTORE any time.", "dim"))
@@ -3203,7 +3205,7 @@ def interactive(custom=None):
             break
         if ch == "":
             continue
-        if ch not in {str(i) for i in range(1, 8)}:
+        if ch not in {str(i) for i in range(1, 9)}:
             print("[!] Invalid choice")
             _pause()
             continue
@@ -3231,6 +3233,11 @@ def interactive(custom=None):
                 print(f"[!] {name} not found")
             else:
                 print(f"[*] {p}\n    -> {do_restore(p)}")
+            state = _menu_state()
+            _pause()
+            _clear()
+        elif ch == "8":
+            cmd_doctor()
             state = _menu_state()
             _pause()
             _clear()
