@@ -3173,6 +3173,101 @@ def _pause():
         print()
 
 
+def _antigravity_exe(ls_path):
+    """Antigravity.exe по пути language_server: <root>/resources/bin/<ls>."""
+    if not ls_path:
+        return None
+    root = Path(ls_path).parent.parent.parent
+    for name in ("Antigravity.exe", "Antigravity", "antigravity"):
+        cand = root / name
+        if cand.exists():
+            return cand
+    return None
+
+
+def _antigravity_logs_dir() -> Path:
+    paths = _ls_log_paths()
+    if paths:
+        return paths[0].parent
+    return Path(os.environ.get("APPDATA", "")) / "Antigravity" / "logs"
+
+
+def _tail_new_lines(f, label, offsets) -> None:
+    try:
+        size = f.stat().st_size
+    except OSError:
+        return
+    off = offsets.get(f, 0)
+    if size < off:
+        off = 0
+    if size == off:
+        offsets[f] = off
+        return
+    try:
+        with open(f, "rb") as fh:
+            fh.seek(off)
+            data = fh.read(size - off)
+    except OSError:
+        return
+    offsets[f] = size
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        print(f"[{label}] {line}")
+
+
+def _launch_antigravity(exe_path, logs_dir, launch_log, poll_interval=0.5) -> int:
+    """Запуск Antigravity с живым хвостом main/language_server логов (отладка)."""
+    import subprocess
+
+    exe_path = Path(exe_path)
+    logs_dir = Path(logs_dir)
+    launch_log = Path(launch_log)
+    watch = [(logs_dir / "main.log", "main"),
+             (logs_dir / "language_server.log", "ls")]
+    offsets = {}
+    for f, _label in watch:
+        try:
+            offsets[f] = f.stat().st_size
+        except OSError:
+            offsets[f] = 0
+    print(f"[*] запуск: {exe_path}")
+    print(f"[*] stdout приложения -> {launch_log}")
+    print("[*] живые логи ниже; Ctrl+C — отписаться (приложение продолжит работу)")
+    try:
+        log_fh = open(launch_log, "a", encoding="utf-8", errors="replace")
+    except OSError as e:
+        print(f"[!] не открыть лог запуска: {e}")
+        return 1
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        log_fh.write(f"\n=== Antigravity debug launch {stamp}: {exe_path} ===\n")
+        log_fh.flush()
+        try:
+            proc = subprocess.Popen([str(exe_path)], stdout=log_fh,
+                                    stderr=subprocess.STDOUT)
+        except Exception as e:
+            print(f"[!] не удалось запустить: {e}")
+            return 1
+        try:
+            while True:
+                for f, label in watch:
+                    _tail_new_lines(f, label, offsets)
+                rc = proc.poll()
+                if rc is not None:
+                    for f, label in watch:
+                        _tail_new_lines(f, label, offsets)
+                    print(f"[*] Antigravity завершилась (код {rc})")
+                    return rc
+                time.sleep(poll_interval)
+        except KeyboardInterrupt:
+            print("\n[*] отписка от логов (приложение продолжает работу)")
+            return -1
+    finally:
+        try:
+            log_fh.close()
+        except Exception:
+            pass
+
+
 def interactive(custom=None):
     state = _menu_state()
     if custom:
@@ -3192,6 +3287,7 @@ def interactive(custom=None):
         print("[7]  Antigravity CLI         from backup")
         print("--- CHECK " + "-" * 50)
         print("[8]  DNS check (doctor)      patch, LS log and geo-DNS diagnosis")
+        print("[9]  Запустить Antigravity   запуск + живые логи для отладки")
         print()
         print("[0]  Exit                    quit the patcher")
         print(_c("Tip: patches are reversible - use RESTORE any time.", "dim"))
@@ -3205,7 +3301,7 @@ def interactive(custom=None):
             break
         if ch == "":
             continue
-        if ch not in {str(i) for i in range(1, 9)}:
+        if ch not in {str(i) for i in range(1, 10)}:
             print("[!] Invalid choice")
             _pause()
             continue
@@ -3238,6 +3334,17 @@ def interactive(custom=None):
             _clear()
         elif ch == "8":
             cmd_doctor()
+            state = _menu_state()
+            _pause()
+            _clear()
+        elif ch == "9":
+            p, _ = state.get("manager", (None, None))
+            exe = _antigravity_exe(p) if p else None
+            if exe is None:
+                print("[!] Antigravity.exe not found")
+            else:
+                _launch_antigravity(exe, _antigravity_logs_dir(),
+                                    _state_path("antigravity-launch.log"))
             state = _menu_state()
             _pause()
             _clear()

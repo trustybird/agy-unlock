@@ -6,6 +6,8 @@ import importlib.util
 import io
 import pathlib
 import sys
+import tempfile
+import types
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -36,6 +38,84 @@ class InteractiveMenuTests(unittest.TestCase):
                 mock.patch.object(p, "_print_menu_panel", lambda state: None), \
                 mock.patch("builtins.input", side_effect=["0"]):
             p.interactive()  # не должен падать и не должен звать doctor
+
+
+class _FakeProc:
+    def __init__(self, on_first_poll):
+        self._on_first_poll = on_first_poll
+        self._n = 0
+
+    def poll(self):
+        self._n += 1
+        if self._n == 1:
+            self._on_first_poll()
+            return None
+        return 0
+
+
+class LaunchAntigravityTests(unittest.TestCase):
+    def test_exe_derived_from_ls_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ls = root / "resources" / "bin" / "language_server.exe"
+            ls.parent.mkdir(parents=True)
+            ls.write_bytes(b"x")
+            self.assertIsNone(p._antigravity_exe(ls))
+            exe = root / "Antigravity.exe"
+            exe.write_bytes(b"x")
+            self.assertEqual(p._antigravity_exe(ls), exe)
+
+    def test_launch_tails_new_log_lines_until_exit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            logs = root / "logs"
+            logs.mkdir()
+            main_log = logs / "main.log"
+            main_log.write_text("old line\n", encoding="utf-8")
+            exe = root / "Antigravity.exe"
+            exe.write_bytes(b"x")
+            launch_log = root / "launch.log"
+            seen = {}
+
+            def on_poll():
+                with main_log.open("a", encoding="utf-8") as fh:
+                    fh.write("new debug line\n")
+
+            def fake_popen(args, **kw):
+                seen["args"] = args
+                seen["kw"] = kw
+                return _FakeProc(on_poll)
+
+            fake_mod = types.SimpleNamespace(Popen=fake_popen, STDOUT=2)
+            out = io.StringIO()
+            with mock.patch.dict(sys.modules, {"subprocess": fake_mod}), \
+                    redirect_stdout(out):
+                rc = p._launch_antigravity(exe, logs, launch_log, poll_interval=0.01)
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen["args"], [str(exe)])
+            text = out.getvalue()
+            self.assertIn("new debug line", text)
+            self.assertNotIn("old line", text)
+
+    def test_menu_item_9_launches(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ls = root / "resources" / "bin" / "language_server.exe"
+            ls.parent.mkdir(parents=True)
+            ls.write_bytes(b"x")
+            exe = root / "Antigravity.exe"
+            exe.write_bytes(b"x")
+            state = {"manager": (str(ls), "patched")}
+            with mock.patch.object(p, "_menu_state", return_value=state), \
+                    mock.patch.object(p, "_print_menu_panel", lambda s: None), \
+                    mock.patch.object(p, "_pause", lambda: None), \
+                    mock.patch.object(p, "_clear", lambda: None), \
+                    mock.patch.object(p, "_launch_antigravity") as launch, \
+                    mock.patch("builtins.input", side_effect=["9", "0"]), \
+                    redirect_stdout(io.StringIO()):
+                p.interactive()
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args[0][0], exe)
 
 
 if __name__ == "__main__":
