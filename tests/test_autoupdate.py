@@ -150,6 +150,7 @@ class AutoupdateCheckTests(unittest.TestCase):
         install = mock.Mock(return_value=True)
         with mock.patch.object(p, "_update_state_load", return_value=state or {}), \
                 mock.patch.object(p, "_update_state_stamp"), \
+                mock.patch.object(p, "_write_error_log"), \
                 mock.patch.object(p, "_install_update", install), \
                 mock.patch.dict(os.environ, env or {}, clear=False):
             if env is None:
@@ -299,6 +300,7 @@ class StampOnAttemptTests(unittest.TestCase):
     def test_fetch_error_still_stamps(self):
         op = _opener(exc=OSError("down"))
         with mock.patch.object(p, "_update_state_load", return_value={}), \
+                mock.patch.object(p, "_write_error_log"), \
                 mock.patch.object(p, "_update_state_stamp") as stamp:
             r = p.autoupdate_check(_open=op, _now=1700000000.0)
         self.assertEqual(r, "error")
@@ -369,11 +371,52 @@ class MainHookTests(unittest.TestCase):
         chk.assert_not_called()
 
     def test_status_swallows_autoupdate_error(self):
-        with mock.patch.object(p, "autoupdate_check", side_effect=RuntimeError("boom")), \
-                mock.patch.object(p, "cmd_status") as st, \
-                redirect_stdout(io.StringIO()):
-            self.assertEqual(p.main(["status"]), 0)
-        st.assert_called_once()
+        with tempfile.TemporaryDirectory() as td:
+            err = pathlib.Path(td) / "autoupdate-error.log"
+            with mock.patch.object(p, "autoupdate_check", side_effect=RuntimeError("boom")), \
+                    mock.patch.object(p, "_autoupdate_error_path", return_value=err), \
+                    mock.patch.object(p, "cmd_status") as st, \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(p.main(["status"]), 0)
+            st.assert_called_once()
+            self.assertIn("boom", err.read_text(encoding="utf-8"))
+
+    def test_main_hook_error_prints_only_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            err = pathlib.Path(td) / "autoupdate-error.log"
+            out = io.StringIO()
+            with mock.patch.object(p, "autoupdate_check", return_value="error"), \
+                    mock.patch.object(p, "_autoupdate_error_path", return_value=err), \
+                    mock.patch.object(p, "cmd_status"), \
+                    redirect_stdout(out):
+                self.assertEqual(p.main(["status"]), 0)
+            self.assertIn(str(err), out.getvalue())
+
+
+class ErrorLogTests(unittest.TestCase):
+    def test_check_error_writes_details_to_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            err = pathlib.Path(td) / "autoupdate-error.log"
+            op = _opener(exc=OSError("boom-xyz"))
+            with mock.patch.object(p, "_update_state_load", return_value={}), \
+                    mock.patch.object(p, "_update_state_stamp"), \
+                    mock.patch.object(p, "_autoupdate_error_path", return_value=err):
+                r = p.autoupdate_check(_open=op, _now=1700000000.0)
+            self.assertEqual(r, "error")
+            self.assertIn("boom-xyz", err.read_text(encoding="utf-8"))
+
+    def test_cmd_update_error_prints_only_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            err = pathlib.Path(td) / "autoupdate-error.log"
+            out = io.StringIO()
+            with mock.patch.object(p, "autoupdate_check", return_value="error"), \
+                    mock.patch.object(p, "_autoupdate_error_path", return_value=err), \
+                    redirect_stdout(out):
+                rc = p.cmd_update()
+            self.assertEqual(rc, 1)
+            text = out.getvalue()
+            self.assertIn(str(err), text)
+            self.assertNotIn("ошибка проверки обновления", text)
 
 
 if __name__ == "__main__":

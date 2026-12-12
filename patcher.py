@@ -80,6 +80,7 @@ import socket
 import struct
 import sys
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 
@@ -3235,7 +3236,12 @@ def _launch_antigravity(exe_path, logs_dir, launch_log, poll_interval=0.5) -> in
     try:
         log_fh = open(launch_log, "a", encoding="utf-8", errors="replace")
     except OSError as e:
-        print(f"[!] не открыть лог запуска: {e}")
+        try:
+            fb = _state_path("launch-error.log")
+        except Exception:
+            fb = Path("launch-error.log")
+        _write_error_log(fb, [f"не открыть лог запуска {launch_log}: {e!r}"])
+        print(f"[*] ошибка запуска, подробности: {fb}")
         return 1
     try:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -3245,7 +3251,9 @@ def _launch_antigravity(exe_path, logs_dir, launch_log, poll_interval=0.5) -> in
             proc = subprocess.Popen([str(exe_path)], stdout=log_fh,
                                     stderr=subprocess.STDOUT)
         except Exception as e:
-            print(f"[!] не удалось запустить: {e}")
+            _write_error_log(launch_log,
+                             [f"не удалось запустить {exe_path}: {e!r}"])
+            print(f"[*] ошибка запуска, подробности: {launch_log}")
             return 1
         try:
             while True:
@@ -3340,11 +3348,13 @@ def interactive(custom=None):
         elif ch == "9":
             p, _ = state.get("manager", (None, None))
             exe = _antigravity_exe(p) if p else None
+            launch_log = _state_path("antigravity-launch.log")
             if exe is None:
-                print("[!] Antigravity.exe not found")
+                _write_error_log(launch_log,
+                                 [f"Antigravity.exe not found (manager={p})"])
+                print(f"[*] ошибка запуска, подробности: {launch_log}")
             else:
-                _launch_antigravity(exe, _antigravity_logs_dir(),
-                                    _state_path("antigravity-launch.log"))
+                _launch_antigravity(exe, _antigravity_logs_dir(), launch_log)
             state = _menu_state()
             _pause()
             _clear()
@@ -3408,6 +3418,28 @@ def _update_state_stamp(now) -> None:
         pass
 
 
+def _autoupdate_error_path() -> Path:
+    try:
+        return _state_path("autoupdate-error.log")
+    except Exception:
+        return Path("autoupdate-error.log")
+
+
+def _write_error_log(path, lines) -> Path:
+    """Детали ошибок — только в файл; в консоль идёт лишь путь (см. вызовы)."""
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(path, "a", encoding="utf-8", errors="replace") as fh:
+            fh.write(f"\n=== {stamp} ===\n")
+            for ln in lines:
+                fh.write(f"{ln}\n")
+    except Exception:
+        pass
+    return path
+
+
 def _read_with_deadline(resp, total) -> bytes:
     deadline = time.monotonic() + total
     chunks = []
@@ -3421,7 +3453,11 @@ def _read_with_deadline(resp, total) -> bytes:
     return b"".join(chunks)
 
 
-def _fetch_latest_release(timeout=5, _open=None):
+def _fetch_latest_release(timeout=5, _open=None, _errlog=None):
+    def _note(msg):
+        if _errlog is not None:
+            _errlog.append(msg)
+
     opener = _open or urllib.request.urlopen
     url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
     req = urllib.request.Request(url, headers={
@@ -3434,8 +3470,9 @@ def _fetch_latest_release(timeout=5, _open=None):
         rel = json.loads(data.decode("utf-8", errors="replace"))
         if isinstance(rel, dict) and rel.get("tag_name"):
             return rel
-    except Exception:
-        pass
+        _note("api: response without tag_name")
+    except Exception as e:
+        _note(f"api: {e!r}")
     # Фолбэк без API-квоты: /releases/latest редиректит на /tag/<tag>.
     # Нужен пользователям за общими geo-прокси, где api.github.com ловит 403.
     try:
@@ -3451,8 +3488,8 @@ def _fetch_latest_release(timeout=5, _open=None):
                 "browser_download_url":
                     f"https://github.com/{UPDATE_REPO}/releases/download/{tag}/agy-unlock-analog.exe",
             }]}
-    except Exception:
-        pass
+    except Exception as e:
+        _note(f"fallback: {e!r}")
     return None
 
 
@@ -3565,7 +3602,12 @@ def _cleanup_old_exe() -> None:
         pass
 
 
-def _install_update(release, _open=None) -> bool:
+def _install_update(release, _open=None, _errlog=None) -> bool:
+    def _fail(msg):
+        if _errlog is not None:
+            _errlog.append(msg)
+        return False
+
     try:
         tag = release.get("tag_name") or ""
         core = ".".join(str(x) for x in _ver_core(tag))
@@ -3574,38 +3616,42 @@ def _install_update(release, _open=None) -> bool:
             asset = _release_asset(release, "agy-unlock-analog.exe")
             url = asset.get("browser_download_url") if asset else None
             if not url:
-                return False
+                return _fail("exe asset not found in release")
             digest = (asset.get("digest") or "").lower()
             if not digest.startswith("sha256:"):
-                return False
+                return _fail("exe asset without sha256 digest, refused")
             dest_exe = _self_path()
             tmp = dest_exe.with_name(dest_exe.name + ".new" + str(os.getpid()))
             if not _download(url, tmp, _open=opener):
-                return False
+                return _fail("exe download failed")
             if _sha256_file(tmp) != digest[7:]:
                 try:
                     tmp.unlink(missing_ok=True)
                 except Exception:
                     pass
-                return False
-            return _install_exe_update(tmp, dest_exe)
+                return _fail("exe digest mismatch")
+            if not _install_exe_update(tmp, dest_exe):
+                return _fail("exe replace failed")
+            return True
         url = f"https://raw.githubusercontent.com/{UPDATE_REPO}/{tag}/patcher.py"
         dest = _self_path()
         tmp = dest.with_name(dest.name + ".new" + str(os.getpid()))
         if not _download(url, tmp, _open=opener):
-            return False
+            return _fail("patcher.py download failed")
         try:
             data = tmp.read_bytes()
-        except Exception:
-            return False
+        except Exception as e:
+            return _fail(f"patcher.py read failed: {e!r}")
         finally:
             try:
                 tmp.unlink(missing_ok=True)
             except Exception:
                 pass
-        return _install_py_update(data, dest, core)
-    except Exception:
-        return False
+        if not _install_py_update(data, dest, core):
+            return _fail("patcher.py rejected (VERSION/compile check)")
+        return True
+    except Exception as e:
+        return _fail(f"install: {e!r}")
 
 
 def autoupdate_check(force=False, _open=None, _now=None) -> str:
@@ -3616,14 +3662,21 @@ def autoupdate_check(force=False, _open=None, _now=None) -> str:
     now = time.time() if _now is None else _now
     if not force and not _update_due(_update_state_load(), now):
         return "skipped"
-    release = _fetch_latest_release(_open=_open)
+    errs = []
+    release = _fetch_latest_release(_open=_open, _errlog=errs)
     _update_state_stamp(now)
     if not release:
+        _write_error_log(_autoupdate_error_path(),
+                         ["fetch latest release failed"] + errs)
         return "error"
     tag = release.get("tag_name") or ""
     if not _is_newer(tag, VERSION):
         return "up-to-date"
-    return f"updated {tag}" if _install_update(release, _open=_open) else "error"
+    if _install_update(release, _open=_open, _errlog=errs):
+        return f"updated {tag}"
+    _write_error_log(_autoupdate_error_path(),
+                     [f"install {tag} failed"] + errs)
+    return "error"
 
 
 def cmd_update() -> int:
@@ -3634,7 +3687,7 @@ def cmd_update() -> int:
     if r == "up-to-date":
         print(f"[*] уже свежая версия {VERSION}")
         return 0
-    print("[-] ошибка проверки обновления")
+    print(f"[*] ошибка обновления, подробности: {_autoupdate_error_path()}")
     return 1
 
 
@@ -3682,8 +3735,12 @@ def main(argv=None):
             _r = autoupdate_check()
             if _r.startswith("updated "):
                 print(f"[+] обновлено до {_r[8:]}, перезапусти патчер")
-        except Exception:
-            pass
+            elif _r == "error":
+                print(f"[*] ошибка автообновления, подробности: {_autoupdate_error_path()}")
+        except Exception as _e:
+            _write_error_log(_autoupdate_error_path(),
+                             [f"startup hook: {_e!r}", traceback.format_exc()])
+            print(f"[*] ошибка автообновления, подробности: {_autoupdate_error_path()}")
     if args.cmd is None:
         interactive()
         return 0

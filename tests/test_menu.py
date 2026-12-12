@@ -118,5 +118,47 @@ class LaunchAntigravityTests(unittest.TestCase):
             self.assertEqual(launch.call_args[0][0], exe)
 
 
+class LaunchErrorLoggingTests(unittest.TestCase):
+    def test_popen_failure_only_path_in_console(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            logs = root / "logs"
+            logs.mkdir()
+            exe = root / "Antigravity.exe"
+            exe.write_bytes(b"x")
+            launch_log = root / "antigravity-launch.log"
+
+            def boom(args, **kw):
+                raise OSError("boom-launch")
+
+            fake_mod = types.SimpleNamespace(Popen=boom, STDOUT=2)
+            out = io.StringIO()
+            with mock.patch.dict(sys.modules, {"subprocess": fake_mod}), \
+                    redirect_stdout(out):
+                rc = p._launch_antigravity(exe, logs, launch_log, poll_interval=0.01)
+            self.assertEqual(rc, 1)
+            text = out.getvalue()
+            self.assertIn(str(launch_log), text)
+            self.assertNotIn("boom-launch", text)
+            self.assertIn("boom-launch", launch_log.read_text(encoding="utf-8"))
+
+    def test_menu9_not_found_only_path_in_console(self):
+        with tempfile.TemporaryDirectory() as td:
+            launch_log = pathlib.Path(td) / "antigravity-launch.log"
+            out = io.StringIO()
+            with mock.patch.object(p, "_menu_state",
+                                   return_value={"manager": (None, "not found")}), \
+                    mock.patch.object(p, "_print_menu_panel", lambda s: None), \
+                    mock.patch.object(p, "_pause", lambda: None), \
+                    mock.patch.object(p, "_clear", lambda: None), \
+                    mock.patch.object(p, "_state_path", return_value=launch_log), \
+                    mock.patch("builtins.input", side_effect=["9", "0"]), \
+                    redirect_stdout(out):
+                p.interactive()
+            text = out.getvalue()
+            self.assertIn(str(launch_log), text)
+            self.assertIn("not found", launch_log.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
