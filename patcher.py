@@ -3294,21 +3294,38 @@ def _update_state_stamp(now) -> None:
 
 
 def _fetch_latest_release(timeout=5, _open=None):
+    opener = _open or urllib.request.urlopen
     url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
     req = urllib.request.Request(url, headers={
         "User-Agent": TOOL_NAME,
         "Accept": "application/vnd.github+json",
     })
-    opener = _open or urllib.request.urlopen
     try:
         with opener(req, timeout=timeout) as resp:
             data = resp.read()
         rel = json.loads(data.decode("utf-8", errors="replace"))
+        if isinstance(rel, dict) and rel.get("tag_name"):
+            return rel
     except Exception:
-        return None
-    if not isinstance(rel, dict) or not rel.get("tag_name"):
-        return None
-    return rel
+        pass
+    # Фолбэк без API-квоты: /releases/latest редиректит на /tag/<tag>.
+    # Нужен пользователям за общими geo-прокси, где api.github.com ловит 403.
+    try:
+        req2 = urllib.request.Request(
+            f"https://github.com/{UPDATE_REPO}/releases/latest",
+            headers={"User-Agent": TOOL_NAME})
+        with opener(req2, timeout=timeout) as resp:
+            final = resp.geturl() or ""
+        tag = final.rstrip("/").rsplit("/tag/", 1)[-1]
+        if tag and tag != "latest":
+            return {"tag_name": tag, "assets": [{
+                "name": "agy-unlock-analog.exe",
+                "browser_download_url":
+                    f"https://github.com/{UPDATE_REPO}/releases/download/{tag}/agy-unlock-analog.exe",
+            }]}
+    except Exception:
+        pass
+    return None
 
 
 def _release_asset(release, name):
@@ -3328,11 +3345,12 @@ def _sha256_file(path) -> str:
     return h.hexdigest()
 
 
-def _download(url, dest, timeout=30) -> bool:
+def _download(url, dest, timeout=30, _open=None) -> bool:
     dest = Path(dest)
+    opener = _open or urllib.request.urlopen
     try:
         req = urllib.request.Request(url, headers={"User-Agent": TOOL_NAME})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener(req, timeout=timeout) as resp:
             data = resp.read()
         dest.write_bytes(data)
         return True
@@ -3395,14 +3413,70 @@ def _install_exe_update(new_file, dest_exe) -> bool:
         return False
 
 
-def _install_update(release) -> bool:
-    return False
+def _self_path() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable)
+    return Path(__file__)
+
+
+def _cleanup_old_exe() -> None:
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        exe = Path(sys.executable)
+        old = exe.with_name(exe.name + ".old")
+        if old.exists():
+            old.unlink()
+    except Exception:
+        pass
+
+
+def _install_update(release, _open=None) -> bool:
+    try:
+        tag = release.get("tag_name") or ""
+        core = ".".join(str(x) for x in _ver_core(tag))
+        opener = _open or urllib.request.urlopen
+        if getattr(sys, "frozen", False):
+            asset = _release_asset(release, "agy-unlock-analog.exe")
+            url = asset.get("browser_download_url") if asset else None
+            if not url:
+                return False
+            dest_exe = _self_path()
+            tmp = dest_exe.with_name(dest_exe.name + ".new" + str(os.getpid()))
+            if not _download(url, tmp, _open=opener):
+                return False
+            digest = (asset.get("digest") or "")
+            if digest.startswith("sha256:") and _sha256_file(tmp) != digest[7:].lower():
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return False
+            return _install_exe_update(tmp, dest_exe)
+        url = f"https://raw.githubusercontent.com/{UPDATE_REPO}/{tag}/patcher.py"
+        dest = _self_path()
+        tmp = dest.with_name(dest.name + ".new" + str(os.getpid()))
+        if not _download(url, tmp, _open=opener):
+            return False
+        try:
+            data = tmp.read_bytes()
+        except Exception:
+            return False
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return _install_py_update(data, dest, core)
+    except Exception:
+        return False
 
 
 def autoupdate_check(force=False, _open=None, _now=None) -> str:
     env = os.environ.get(UPDATE_ENV, "")
-    if env and env != "0":
+    if not force and env and env != "0":
         return "skipped"
+    _cleanup_old_exe()
     now = time.time() if _now is None else _now
     if not force and not _update_due(_update_state_load(), now):
         return "skipped"
@@ -3413,7 +3487,19 @@ def autoupdate_check(force=False, _open=None, _now=None) -> str:
     tag = release.get("tag_name") or ""
     if not _is_newer(tag, VERSION):
         return "up-to-date"
-    return f"updated {tag}" if _install_update(release) else "error"
+    return f"updated {tag}" if _install_update(release, _open=_open) else "error"
+
+
+def cmd_update() -> int:
+    r = autoupdate_check(force=True)
+    if r.startswith("updated "):
+        print(f"[+] обновлено до {r[8:]}, перезапусти патчер")
+        return 0
+    if r == "up-to-date":
+        print(f"[*] уже свежая версия {VERSION}")
+        return 0
+    print("[-] ошибка проверки обновления")
+    return 1
 
 
 def main(argv=None):
@@ -3453,7 +3539,15 @@ def main(argv=None):
     sub.add_parser("prune", help="снять демон")
     sub.add_parser("doctor", help="диагностика: патч, ошибки в логе LS, DNS-покрытие geo")
     sub.add_parser("version", help="версия")
+    sub.add_parser("update", help="проверить и установить обновление патчера")
     args = ap.parse_args(argv)
+    if args.cmd not in ("version", "update"):
+        try:
+            _r = autoupdate_check()
+            if _r.startswith("updated "):
+                print(f"[+] обновлено до {_r[8:]}, перезапусти патчер")
+        except Exception:
+            pass
     if args.cmd is None:
         interactive()
         return 0
@@ -3487,6 +3581,8 @@ def main(argv=None):
     if args.cmd == "version":
         print(f"{TOOL_NAME} {VERSION}")
         return 0
+    if args.cmd == "update":
+        return cmd_update()
     if args.cmd == "doctor":
         return cmd_doctor()
     ap.print_help()

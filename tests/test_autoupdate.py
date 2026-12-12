@@ -104,6 +104,23 @@ class FetchLatestTests(unittest.TestCase):
             return _FakeResp(b"not json")
         self.assertIsNone(p._fetch_latest_release(_open=bad))
 
+    def test_api_down_fallback_to_redirect_tag(self):
+        class RedirectResp(_FakeResp):
+            def geturl(self):
+                return "https://github.com/trustybird/agy-unlock/releases/tag/v9.9.9"
+
+        def op(req, timeout=None):
+            if "api.github.com" in req.full_url:
+                raise OSError("403 rate limit")
+            return RedirectResp(b"")
+
+        got = p._fetch_latest_release(_open=op)
+        self.assertEqual(got["tag_name"], "v9.9.9")
+        asset = p._release_asset(got, "agy-unlock-analog.exe")
+        self.assertTrue(asset["browser_download_url"].endswith(
+            "/releases/download/v9.9.9/agy-unlock-analog.exe"))
+        self.assertNotIn("digest", asset)
+
 
 class ReleaseAssetTests(unittest.TestCase):
     def test_found(self):
@@ -218,6 +235,41 @@ class Sha256FileTests(unittest.TestCase):
             f.write_bytes(b"abc" * 100000)
             self.assertEqual(p._sha256_file(f),
                              hashlib.sha256(b"abc" * 100000).hexdigest())
+
+
+class ForcedInstallTests(unittest.TestCase):
+    NOW = 1_700_000_000.0
+
+    def test_force_bypasses_env_optout(self):
+        # явный update (force) игнорирует env-отключение: fetch происходит
+        op = _opener(_release("v0.0.1"))
+        with mock.patch.object(p, "_update_state_load", return_value={}), \
+                mock.patch.object(p, "_update_state_stamp"), \
+                mock.patch.dict(os.environ, {p.UPDATE_ENV: "1"}, clear=False):
+            r = p.autoupdate_check(force=True, _open=op, _now=self.NOW)
+        self.assertEqual(r, "up-to-date")
+        self.assertEqual(len(op.calls), 1)
+
+    def test_forced_check_installs_py_payload(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "patcher.py"
+            dest.write_bytes(b"OLD\n")
+            payload = _py_payload("9.9.9")
+
+            def dispatch(req, timeout=None):
+                if "api.github.com" in req.full_url:
+                    return _FakeResp(json.dumps(_release("v9.9.9")).encode("utf-8"))
+                return _FakeResp(payload)
+
+            with mock.patch.object(p, "_self_path", return_value=dest), \
+                    mock.patch.object(p, "_update_state_load", return_value={}), \
+                    mock.patch.object(p, "_update_state_stamp"), \
+                    mock.patch.dict(os.environ, {}, clear=True):
+                r = p.autoupdate_check(force=True, _open=dispatch, _now=self.NOW)
+            self.assertEqual(r, "updated v9.9.9")
+            self.assertEqual(dest.read_bytes(), payload)
+            bak = dest.with_name(dest.name + ".bak")
+            self.assertEqual(bak.read_bytes(), b"OLD\n")
 
 
 if __name__ == "__main__":
