@@ -3233,6 +3233,42 @@ def interactive(custom=None):
             _clear()
 
 
+# ------------------------------------------------- autoupdate ---
+UPDATE_REPO = "trustybird/agy-unlock"
+UPDATE_CHECK_INTERVAL = 24 * 3600
+UPDATE_ENV = "AGY_UNLOCK_NO_UPDATE"
+
+
+def _ver_core(v) -> tuple:
+    s = str(v or "").strip()
+    if s[:1] in ("v", "V"):
+        s = s[1:]
+    s = s.split("-")[0]
+    parts = []
+    for chunk in s.split("."):
+        try:
+            parts.append(int(chunk))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts) or (0,)
+
+
+def _is_newer(latest, current) -> bool:
+    a, b = _ver_core(latest), _ver_core(current)
+    n = max(len(a), len(b))
+    a += (0,) * (n - len(a))
+    b += (0,) * (n - len(b))
+    return a > b
+
+
+def _update_due(state, now) -> bool:
+    try:
+        last = float(state.get("last_check") or 0)
+    except (TypeError, ValueError):
+        return True
+    return now - last >= UPDATE_CHECK_INTERVAL
+
+
 def main(argv=None):
     if sys.platform.startswith("win"):
         # schtasks отдаёт cp866/cp1251, errors="replace" даёт U+FFFD —
