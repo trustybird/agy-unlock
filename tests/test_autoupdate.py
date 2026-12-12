@@ -2,11 +2,13 @@
 
 Запуск: python -m unittest discover -s tests -v
 """
+import hashlib
 import importlib.util
 import json
 import os
 import pathlib
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -163,6 +165,59 @@ class AutoupdateCheckTests(unittest.TestCase):
                 mock.patch.object(p, "_update_state_stamp"), \
                 mock.patch.object(p, "_install_update", return_value=False):
             self.assertEqual(p.autoupdate_check(_open=op, _now=self.NOW), "error")
+
+
+def _py_payload(ver="9.9.9", broken=False):
+    if broken:
+        return f'VERSION = "{ver}-analog"\ndef broken(:\n'.encode("utf-8")
+    return f'VERSION = "{ver}-analog"\nX = 1\n'.encode("utf-8")
+
+
+class InstallPyTests(unittest.TestCase):
+    def test_replaces_and_backs_up(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "patcher.py"
+            dest.write_bytes(b"OLD\n")
+            self.assertTrue(p._install_py_update(_py_payload(), dest, "9.9.9"))
+            self.assertEqual(dest.read_bytes(), _py_payload())
+            bak = dest.with_name(dest.name + ".bak")
+            self.assertEqual(bak.read_bytes(), b"OLD\n")
+
+    def test_wrong_version_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "patcher.py"
+            dest.write_bytes(b"OLD\n")
+            self.assertFalse(p._install_py_update(_py_payload("1.0.0"), dest, "9.9.9"))
+            self.assertEqual(dest.read_bytes(), b"OLD\n")
+
+    def test_syntax_error_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "patcher.py"
+            dest.write_bytes(b"OLD\n")
+            self.assertFalse(p._install_py_update(_py_payload(broken=True), dest, "9.9.9"))
+            self.assertEqual(dest.read_bytes(), b"OLD\n")
+
+
+class InstallExeTests(unittest.TestCase):
+    def test_rename_trick(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "agy-unlock-analog.exe"
+            newf = pathlib.Path(td) / "new.exe"
+            dest.write_bytes(b"OLD")
+            newf.write_bytes(b"NEWX")
+            self.assertTrue(p._install_exe_update(newf, dest))
+            self.assertEqual(dest.read_bytes(), b"NEWX")
+            old = dest.with_name(dest.name + ".old")
+            self.assertEqual(old.read_bytes(), b"OLD")
+
+
+class Sha256FileTests(unittest.TestCase):
+    def test_matches_hashlib(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = pathlib.Path(td) / "f.bin"
+            f.write_bytes(b"abc" * 100000)
+            self.assertEqual(p._sha256_file(f),
+                             hashlib.sha256(b"abc" * 100000).hexdigest())
 
 
 if __name__ == "__main__":

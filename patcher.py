@@ -73,6 +73,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import py_compile
 import re
 import shutil
 import socket
@@ -3317,6 +3318,81 @@ def _release_asset(release, name):
         if isinstance(a, dict) and a.get("name") == name:
             return a
     return None
+
+
+def _sha256_file(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _download(url, dest, timeout=30) -> bool:
+    dest = Path(dest)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": TOOL_NAME})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read()
+        dest.write_bytes(data)
+        return True
+    except Exception:
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
+
+
+def _install_py_update(data: bytes, dest, expected_core: str) -> bool:
+    dest = Path(dest)
+    try:
+        text = data.decode("utf-8")
+    except Exception:
+        return False
+    if f'VERSION = "{expected_core}-analog"' not in text:
+        return False
+    tmp = dest.with_name(dest.name + ".new" + str(os.getpid()))
+    pyc = dest.with_name(tmp.name + ".pyc")
+    try:
+        tmp.write_bytes(data)
+        py_compile.compile(str(tmp), cfile=str(pyc), doraise=True)
+        if dest.exists():
+            shutil.copy2(dest, dest.with_name(dest.name + ".bak"))
+        os.replace(tmp, dest)
+        return True
+    except Exception:
+        return False
+    finally:
+        for f in (tmp, pyc):
+            try:
+                f.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def _install_exe_update(new_file, dest_exe) -> bool:
+    dest_exe = Path(dest_exe)
+    new_file = Path(new_file)
+    old = dest_exe.with_name(dest_exe.name + ".old")
+    try:
+        if old.exists():
+            old.unlink()
+    except Exception:
+        pass
+    try:
+        os.replace(dest_exe, old)
+    except Exception:
+        return False
+    try:
+        os.replace(new_file, dest_exe)
+        return True
+    except Exception:
+        try:
+            os.replace(old, dest_exe)
+        except Exception:
+            pass
+        return False
 
 
 def _install_update(release) -> bool:
