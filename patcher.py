@@ -183,6 +183,17 @@ MGR_X64_AUTH_V2 = Gate(
     arch="x64",
 )
 
+# -- manager x64 unified sign-in refusal, ЭКСПЕРИМЕНТАЛЬНО (2.40) --
+# cmp dword [rdx+0x60],1 / nop / jne -> nop*6. НЕ входит в обычный unlock:
+# применяется только явной подкомандой `plans` (тест на ПК с отказом).
+PLANS_GATE = Gate(
+    rb"\x83\x7a\x60\x01\x0f\x1f\x40\x00\x0f\x85....",
+    rb"\x83\x7a\x60\x01\x0f\x1f\x40\x00\x90\x90\x90\x90\x90\x90",
+    [(8, b"\x90" * 6)],
+    desc="plans refusal jne (experimental)",
+    arch="x64",
+)
+
 # -- manager x64 eligibility (xbox_dns/175, language_server 2.21.1+) --
 # None = wildcard байт. Фиксов два, применяются атомарно.
 # Две раскладки одного и того же кода:
@@ -3360,6 +3371,64 @@ def interactive(custom=None):
             _clear()
 
 
+def _patch_plans_refusal(path, check_only=False, ranges=None):
+    """Экспериментальный патч отказа unified sign-in. Возвращает (статус, offset)."""
+    path = Path(path)
+    data = path.read_bytes()
+    if ranges is None:
+        try:
+            ranges, _arch = exec_info(path)
+        except Exception:
+            ranges = [(0, len(data))]
+    try:
+        st, off = PLANS_GATE.state(data, ranges)
+    except SigAmbiguous:
+        return ("ambiguous", None)
+    except SigError:
+        return ("not-found", None)
+    if st == "patched":
+        return ("already", off)
+    if check_only:
+        return ("patchable", off)
+    bak = path.with_name(path.name + ".preplansbak")
+    if not bak.exists():
+        shutil.copy2(path, bak)
+    with open(path, "r+b") as fh:
+        for delta, fix in PLANS_GATE.fixes:
+            fh.seek(off + delta)
+            fh.write(fix)
+        fh.flush()
+    return ("patched", off)
+
+
+def cmd_plans(path=None, check_only=False) -> int:
+    if path is None:
+        path = find_all_targets().get("manager")
+        if path is None:
+            print("[!] language_server не найден")
+            return 1
+    try:
+        status, off = _patch_plans_refusal(path, check_only=check_only)
+    except OSError as e:
+        print(f"[!] не удалось открыть файл (приложение запущено?): {e}")
+        return 1
+    if status == "patched":
+        print(f"[+] plans jne -> nop*6 @{hex(off + 8)} (эксперимент)")
+        print("[+] откат: копия .preplansbak поверх language_server.exe при закрытом приложении")
+        return 0
+    if status == "already":
+        print("[*] plans-патч уже применён")
+        return 0
+    if status == "patchable":
+        print(f"[*] применимо @{hex(off + 8)} (запусти без --check для записи)")
+        return 0
+    if status == "ambiguous":
+        print("[-] сигнатура неоднозначна, отказываюсь гадать")
+        return 1
+    print("[-] сигнатура не найдена: нужен language_server 2.40.0 x64, сначала обычный unlock")
+    return 1
+
+
 # ------------------------------------------------- autoupdate ---
 UPDATE_REPO = "trustybird/agy-unlock"
 UPDATE_CHECK_INTERVAL = 24 * 3600
@@ -3729,6 +3798,9 @@ def main(argv=None):
     sub.add_parser("doctor", help="диагностика: патч, ошибки в логе LS, DNS-покрытие geo")
     sub.add_parser("version", help="версия")
     sub.add_parser("update", help="проверить и установить обновление патчера")
+    p_pl = sub.add_parser("plans", help="ЭКСПЕРИМЕНТАЛЬНО: патч отказа unified sign-in (2.40)")
+    p_pl.add_argument("--path", default=None)
+    p_pl.add_argument("--check", action="store_true", help="только проверить применимость")
     args = ap.parse_args(argv)
     if args.cmd not in ("version", "update"):
         try:
@@ -3776,6 +3848,8 @@ def main(argv=None):
         return 0
     if args.cmd == "update":
         return cmd_update()
+    if args.cmd == "plans":
+        return cmd_plans(args.path, args.check)
     if args.cmd == "doctor":
         return cmd_doctor()
     ap.print_help()
