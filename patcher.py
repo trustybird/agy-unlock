@@ -3194,7 +3194,7 @@ def _antigravity_logs_dir() -> Path:
     return Path(os.environ.get("APPDATA", "")) / "Antigravity" / "logs"
 
 
-def _tail_new_lines(f, label, offsets) -> None:
+def _tail_new_lines(f, label, offsets, out) -> None:
     try:
         size = f.stat().st_size
     except OSError:
@@ -3213,7 +3213,8 @@ def _tail_new_lines(f, label, offsets) -> None:
         return
     offsets[f] = size
     for line in data.decode("utf-8", errors="replace").splitlines():
-        print(f"[{label}] {line}")
+        out.write(f"[{label}] {line}\n")
+    out.flush()
 
 
 def _launch_antigravity(exe_path, logs_dir, launch_log, poll_interval=0.5) -> int:
@@ -3231,9 +3232,6 @@ def _launch_antigravity(exe_path, logs_dir, launch_log, poll_interval=0.5) -> in
             offsets[f] = f.stat().st_size
         except OSError:
             offsets[f] = 0
-    print(f"[*] запуск: {exe_path}")
-    print(f"[*] stdout приложения -> {launch_log}")
-    print("[*] живые логи ниже; Ctrl+C — отписаться (приложение продолжит работу)")
     try:
         log_fh = open(launch_log, "a", encoding="utf-8", errors="replace")
     except OSError as e:
@@ -3256,19 +3254,20 @@ def _launch_antigravity(exe_path, logs_dir, launch_log, poll_interval=0.5) -> in
                              [f"не удалось запустить {exe_path}: {e!r}"])
             print(f"[*] ошибка запуска, подробности: {launch_log}")
             return 1
+        print(f"[*] логи: {launch_log}")
         try:
             while True:
                 for f, label in watch:
-                    _tail_new_lines(f, label, offsets)
+                    _tail_new_lines(f, label, offsets, log_fh)
                 rc = proc.poll()
                 if rc is not None:
                     for f, label in watch:
-                        _tail_new_lines(f, label, offsets)
-                    print(f"[*] Antigravity завершилась (код {rc})")
+                        _tail_new_lines(f, label, offsets, log_fh)
+                    print(f"[*] Antigravity завершилась (код {rc}), логи: {launch_log}")
                     return rc
                 time.sleep(poll_interval)
         except KeyboardInterrupt:
-            print("\n[*] отписка от логов (приложение продолжает работу)")
+            print(f"[*] отписка от логов, логи: {launch_log}")
             return -1
     finally:
         try:
@@ -3296,7 +3295,7 @@ def interactive(custom=None):
         print("[7]  Antigravity CLI         from backup")
         print("--- CHECK " + "-" * 50)
         print("[8]  DNS check (doctor)      patch, LS log and geo-DNS diagnosis")
-        print("[9]  Запустить Antigravity   запуск + живые логи для отладки")
+        print("[9]  Запустить Antigravity   запуск, логи в файл (отладка)")
         print()
         print("[0]  Exit                    quit the patcher")
         print(_c("Tip: patches are reversible - use RESTORE any time.", "dim"))

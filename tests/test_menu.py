@@ -65,7 +65,7 @@ class LaunchAntigravityTests(unittest.TestCase):
             exe.write_bytes(b"x")
             self.assertEqual(p._antigravity_exe(ls), exe)
 
-    def test_launch_tails_new_log_lines_until_exit(self):
+    def test_launch_writes_log_lines_to_file_only_path_in_console(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             logs = root / "logs"
@@ -94,8 +94,11 @@ class LaunchAntigravityTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(seen["args"], [str(exe)])
             text = out.getvalue()
-            self.assertIn("new debug line", text)
-            self.assertNotIn("old line", text)
+            self.assertIn(str(launch_log), text)
+            self.assertNotIn("new debug line", text)
+            file_text = launch_log.read_text(encoding="utf-8")
+            self.assertIn("new debug line", file_text)
+            self.assertNotIn("old line", file_text)
 
     def test_menu_item_9_launches(self):
         with tempfile.TemporaryDirectory() as td:
