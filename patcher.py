@@ -84,7 +84,7 @@ import traceback
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.4.1-analog"
+VERSION = "2.4.2-analog"
 TOOL_NAME = "agy-unlock-analog"
 SIGPACK_FORMAT = 1
 
