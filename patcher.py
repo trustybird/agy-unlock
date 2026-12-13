@@ -2724,6 +2724,11 @@ def _ip_kind(ip: str) -> str:
 # Или при авторизации (onboardUser) в 403 PERMISSION_DENIED:
 #   "reason": "UNSUPPORTED_LOCATION" (account is not currently available in your location)
 _LS_REFUSAL_RE = re.compile(r"user location is not supported|unsupported_location", re.I)
+# Отказ планов 2.40: формулировка из plans.go:332 и дубль из login_telemetry.
+# В отличие от UNSUPPORTED_LOCATION, здесь нет кода страны — только refusal и
+# failure_kind=license_required. Две строки = одно событие, считаем один раз.
+_LS_PLANS_REFUSAL_RE = re.compile(
+    r'refusal\s*=\s*"[^"\n]*not eligible|failure_kind\s*=\s*license_required', re.I)
 _LS_DETECTED_RE = re.compile(r'detected_location\\?":\s*\\?"([A-Z]{2})')
 
 
@@ -2732,12 +2737,24 @@ def _scan_ls_log(text: str):
     verdict 'location-block' = сервер ответил отказом по региону."""
     verdict = detail = last_ts = None
     count = 0
+    plans_seen = False
     m = _LS_DETECTED_RE.search(text)
     if m:
         verdict = "location-block"
         detail = m.group(1)
     for line in text.splitlines():
         low = line.lower()
+        if _LS_PLANS_REFUSAL_RE.search(line):
+            tm = re.search(r'([EWI])(\d{4}) (\d{2}:\d{2}:\d{2})', line)
+            if tm:
+                last_ts = f"{tm.group(2)} {tm.group(3)}"
+            verdict = "location-block"
+            if detail is None:
+                detail = "plans-refusal"
+            if not plans_seen:
+                count += 1
+                plans_seen = True
+            continue
         refused = bool(_LS_REFUSAL_RE.search(line)) or "LOCATION_NOT_ELIGIBLE" in line
         denied = "PERMISSION_DENIED" in line and "403" in line
         if not (refused or denied):
