@@ -36,6 +36,12 @@ agy-unlock-analog v2 — открытый аналог Antigravity Unlock.
 - CLI_X64_V2 (QNIX, CLI 1.2.16+, MIT): test + je + cmp + jne + call + spills
     fix 48 85 C0 90 @+9
 - CLI_X64_V1 (OAP V1.3.8, GPL-3.0): тот же префикс без spill-хвоста (старые CLI)
+- CLI_X64_BACKEND / CLI_X64_PLAN / CLI_ARM64_PLAN (vezlin1, MIT, opcodes.rs):
+    AuthResult проверяется в RCX (test rcx,rcx / cmp byte[rcx+8],0), а у
+    checkConsumerPlanEligibility (CLI 1.5.28+) после флага идёт колбэк плана.
+    fix: cmp byte[rcx+8],0 -> 90 90 90 90 @+18 (x64); LDRB W3,[X0,#8] ->
+    MOV W3,#1 @+8 (arm64). В одном бинаре живут оба гейта, поэтому
+    resolve_cli_gates() отдаёт СПИСОК и do_patch_cli применяет все сразу.
 - ARM64 гейты: портированы из OAP V1.3.8 (GPL-3.0) / QNIX (MIT), локально
   проверить не на чем (нет ARM-бинарей) — помечены experimental.
 - IDE JS (vezlin tolerant + QNIX single-replace):
@@ -54,6 +60,11 @@ agy-unlock-analog v2 — открытый аналог Antigravity Unlock.
   переименовываем в .bak. Откат возвращает как было.
 - Новые цели: language_server* с платформенными суффиксами в
   extensions/antigravity/bin; IDE 2.6.0 качает бэкенд в ~/.gemini/bin.
+- doctor: три разных вердикта вместо одного — отказ по региону, 402 Payment
+  Required на oauth2.googleapis.com/token (вердикт Google по аккаунту, не DNS)
+  и мёртвый релей (DNS отвечает, TCP:443 нет). Домены входа (oauth2/accounts/
+  www) в норме идут в настоящий Google: geo-провайдеры их не подменяют
+  (vezlin provider.rs NRPT_AGENT намеренно без OAuth), подмена ломает вход.
 
 Не переносится из confeden намеренно: переименование https_proxy ->
 AG_LS_PROXY нужно только их локальной прокси-службе (127.0.0.1:53129),
@@ -84,7 +95,7 @@ import traceback
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.4.7-analog"
+VERSION = "2.4.8-analog"
 TOOL_NAME = "agy-unlock-analog"
 SIGPACK_FORMAT = 1
 
@@ -146,12 +157,13 @@ def _unique_search(pattern: re.Pattern, data: bytes, ranges, label: str):
 class Gate:
     """Один бинарный гейт: orig/patched regex, список (delta, bytes) фиксов."""
 
-    def __init__(self, sig, patched, fixes, desc="", arch=None):
+    def __init__(self, sig, patched, fixes, desc="", arch=None, name=""):
         self.sig = re.compile(sig, re.S)
         self.patched = re.compile(patched, re.S)
         self.fixes = list(fixes)  # [(delta:int, bytes)]
         self.desc = desc
         self.arch = arch  # None = любая
+        self.name = name or "cli"  # ключ в отчёте scan_cli
 
     def state(self, data: bytes, ranges) -> tuple[str, int]:
         o = _unique_search(self.sig, data, ranges, self.desc or "gate")
@@ -326,6 +338,39 @@ CLI_X64_V1 = Gate(
     arch="x64",
 )
 
+# -- cli x64 backend (RCX, CLI 1.5.2x+; vezlin opcodes.rs BACKEND) --
+# AuthResult едет не в RAX, а в RCX: test rax,rax; jne err; test rcx,rcx; je nil;
+# cmp byte[rcx+8],0; jne ineligible; mov rax,rcx; call IneligibilityFromResult.
+# Флаг сравнивается в RCX (+18), поэтому старые CLI_X64_* его не видят.
+CLI_X64_BACKEND = Gate(
+    rb"\x48\x85\xc0\x0f\x85....\x48\x85\xc9\x0f\x84....\x80\x79\x08\x00"
+    rb"\x0f\x85....\x48\x89\xc8\x90?\xe8....",
+    rb"\x48\x85\xc0\x0f\x85....\x48\x85\xc9\x0f\x84....\x90\x90\x90\x90"
+    rb"\x0f\x85....\x48\x89\xc8\x90?\xe8....",
+    [(18, b"\x90\x90\x90\x90")],
+    desc="auth gate off (cli x64 backend/rcx)",
+    arch="x64",
+    name="cli-backend",
+)
+
+# -- cli x64 plan eligibility (checkConsumerPlanEligibility, CLI 1.5.28+) --
+# Тот же префикс, но после флага идёт колбэк плана (mov rdx,[rsp+..]; call rax;
+# test al,al; jne skip) и call IneligibilityFromResult. Это ровно тот отказ
+# license_required/plans, который мы снимаем переименованием строки: кодовый
+# патч — независимая страховка, если строка в новой сборке переименована.
+CLI_X64_PLAN = Gate(
+    rb"\x48\x85\xc0\x0f\x85....\x48\x85\xc9\x0f\x84....\x80\x79\x08\x00"
+    rb"\x0f\x85....\x48\x8b\x94\x24....\x48\x8b\x02\xff\xd0\x90?\x84\xc0"
+    rb"\x0f\x85....\x48\x8b\x84\x24....\x90?\xe8....",
+    rb"\x48\x85\xc0\x0f\x85....\x48\x85\xc9\x0f\x84....\x90\x90\x90\x90"
+    rb"\x0f\x85....\x48\x8b\x94\x24....\x48\x8b\x02\xff\xd0\x90?\x84\xc0"
+    rb"\x0f\x85....\x48\x8b\x84\x24....\x90?\xe8....",
+    [(18, b"\x90\x90\x90\x90")],
+    desc="plan eligibility off (cli x64 1.5.28+)",
+    arch="x64",
+    name="cli-plan",
+)
+
 # -- manager arm64 (OAP/QNIX/vezlin; experimental — ARM-бинарей под рукой нет) --
 MGR_ARM64 = Gate(
     rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].."
@@ -348,6 +393,83 @@ CLI_ARM64 = Gate(
     desc="eligibility screen off (cli arm64, experimental)",
     arch="arm64",
 )
+
+# -- cli arm64 plan gate (checkConsumerPlanEligibility, ARM64; vezlin opcodes.rs) --
+# Тот же вход (CBNZ X1; CBZ X0), но флаг в W3, дальше колбэк (BLR X0) и BL
+# IneligibilityFromResult. MOV W3,#1 вместо LDRB W3,[X0,#8] — ниловую и
+# ошибочную ветки не трогаем.
+CLI_ARM64_PLAN = Gate(
+    rb"[\x01\x21\x41\x61\x81\xa1\xc1\xe1]..\xb5[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4"
+    rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].[\x00-\x07]\x37"
+    rb"........\x00\x00\x3f\xd6"
+    rb"[\x00\x20\x40\x60\x80\xa0\xc0\xe0].[\x00-\x07]\x37.......[\x94-\x97]",
+    rb"[\x01\x21\x41\x61\x81\xa1\xc1\xe1]..\xb5[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4"
+    rb"\x23\x00\x80\x52[\x03\x23\x43\x63\x83\xa3\xc3\xe3].[\x00-\x07]\x37"
+    rb"........\x00\x00\x3f\xd6"
+    rb"[\x00\x20\x40\x60\x80\xa0\xc0\xe0].[\x00-\x07]\x37.......[\x94-\x97]",
+    [(8, b"\x23\x00\x80\x52")],
+    desc="plan eligibility off (cli arm64, experimental)",
+    arch="arm64",
+    name="cli-plan",
+)
+
+# Порядок важен: V2 (самый специфичный) до V1 — иначе V1 матчит тот же сайт.
+CLI_GATES_X64 = (CLI_X64_V2, CLI_X64_V1, CLI_X64_BACKEND, CLI_X64_PLAN)
+CLI_GATES_ARM64 = (CLI_ARM64, CLI_ARM64_PLAN)
+
+
+def resolve_cli_gates(data: bytes, ranges, arch):
+    """Все совпавшие гейты CLI: [(name, state, offset, gate)].
+
+    В 1.5.28+ в одном бинаре живут ДВА гейта — логин и план. Прежний код брал
+    первый совпавший, поэтому план оставался закрытым. Дубли по смещению
+    отбрасываются (V1 матчит тот же сайт, что V2).
+    """
+    if arch == "arm64":
+        cands = CLI_GATES_ARM64
+    elif arch == "x64":
+        cands = CLI_GATES_X64
+    elif arch is None:
+        cands = CLI_GATES_X64 + CLI_GATES_ARM64
+    else:
+        cands = ()
+    out = []
+    for g in cands:
+        try:
+            st, off = g.state(data, ranges)
+        except SigError:
+            continue
+        if any(off == o for _n, _s, o, _g in out):
+            continue
+        out.append((g.name, st, off, g))
+    if not out:
+        raise SigError("cli: сигнатура не найдена (неподдерживаемая версия?)")
+    return out
+
+
+def _apply_cli_gates(data: bytes, gates) -> bytes:
+    """Применяет фиксы всех unpatched-гейтов. Идемпотентно."""
+    out = bytes(data)
+    for _name, st, off, g in gates:
+        if st != "unpatched":
+            continue
+        out = _apply_fixes(out, off, g.fixes)
+    return out
+
+
+def _cli_summary(gates) -> str:
+    """patched|unpatched|partial-...|unknown по списку гейтов CLI."""
+    if not gates:
+        return "unknown"
+    states = {g[1] for g in gates}
+    if states == {"patched"}:
+        return "patched"
+    if states == {"unpatched"}:
+        return "unpatched"
+    if "patched" in states or "unpatched" in states:
+        return "partial-" + "+".join(f"{g[0]}={g[1]}" for g in gates)
+    return "unknown"
+
 
 # -- ide main.js (vezlin tolerant regex + QNIX single-replace) --
 # Патчим main.js на уровне БАЙТОВ, а не текста: read_text() в Python
@@ -1682,19 +1804,13 @@ def scan_cli(path: Path):
         ranges, arch = exec_info(path)
     except (OSError, ValueError):
         return ("unknown", {}, {})
-    cands = [CLI_X64_V2, CLI_X64_V1, CLI_ARM64] if arch in (None, "x64") else [CLI_ARM64]
-    if arch == "arm64":
-        cands = [CLI_ARM64]
+    try:
+        gates = resolve_cli_gates(data, ranges, arch)
+    except SigError:
+        gates = []
     results = {}
-    for g in cands:
-        if g.arch is not None and arch is not None and g.arch != arch:
-            continue
-        try:
-            st, off = g.state(data, ranges)
-            results["cli"] = (st, off)
-            break
-        except (SigError, SigAmbiguous):
-            continue
+    for name, st, off, _g in gates:
+        results[name] = (st, off)
     rst, _n = rename_state(data)
     if rst != "unknown":
         results["rename"] = (rst, None)
@@ -2287,50 +2403,38 @@ def do_patch_cli(target_path: Path) -> str:
         ranges, arch = exec_info(target_path)
     except OSError as e:
         return f"read-error: {e}"
-    cands = [CLI_X64_V2, CLI_X64_V1, CLI_ARM64] if arch in (None, "x64") else [CLI_ARM64]
-    if arch == "arm64":
-        cands = [CLI_ARM64]
-    chosen = None
-    last = "no-gate-matched"
-    for g in cands:
-        if g.arch is not None and arch is not None and g.arch != arch:
-            continue
-        try:
-            st, off = g.state(data, ranges)
-        except (SigError, SigAmbiguous) as e:
-            last = str(e)
-            continue
-        chosen = (g, st, off)
-        break
+    try:
+        gates = resolve_cli_gates(data, ranges, arch)
+        last = "no-gate-matched"
+    except SigError as e:
+        gates, last = [], str(e)
     rename_needed = rename_state(data)[0] in ("unpatched", "partial")
-    if chosen is None:
-        if rename_needed:
-            # rename-гейт самодостаточен (confeden): если байтовых гейтов в
-            # этой сборке нет, переименование поля снимает блокировку одно.
-            if _locked_win(target_path):
-                return "locked: close Antigravity CLI first (file is busy), then retry"
-            err = _ensure_backup(target_path)
-            if err:
-                return err
-            new, _cnt = _apply_rename(data)
-            werr = _mac_write(target_path, new)
-            if werr:
-                return werr
-            if scan_cli(target_path)[0] != "patched":
-                return "verify-failed"
-            serr = _mac_finalize(target_path)
-            return ("patched (rename)" if not serr
-                    else f"patched (rename):{serr}")
-        return f"pattern-not-found:{last}"
-    g, st, off = chosen
-    if st == "patched" and not rename_needed:
-        return _already_patched(target_path)
+    pending = [g for g in gates if g[1] == "unpatched"]
+    if not pending and not rename_needed:
+        return _already_patched(target_path) if gates else f"pattern-not-found:{last}"
+    if not gates:
+        # rename-гейт самодостаточен (confeden): если байтовых гейтов в
+        # этой сборке нет, переименование поля снимает блокировку одно.
+        if _locked_win(target_path):
+            return "locked: close Antigravity CLI first (file is busy), then retry"
+        err = _ensure_backup(target_path)
+        if err:
+            return err
+        new, _cnt = _apply_rename(data)
+        werr = _mac_write(target_path, new)
+        if werr:
+            return werr
+        if scan_cli(target_path)[0] != "patched":
+            return "verify-failed"
+        serr = _mac_finalize(target_path)
+        return ("patched (rename)" if not serr
+                else f"patched (rename):{serr}")
     if _locked_win(target_path):
         return "locked: close Antigravity CLI first (file is busy), then retry"
     err = _ensure_backup(target_path)
     if err:
         return err
-    new = _apply_fixes(data, off, g.fixes)
+    new = _apply_cli_gates(data, pending)
     if rename_needed:
         new, _cnt = _apply_rename(new)
     werr = _mac_write(target_path, new)
@@ -2768,6 +2872,30 @@ def _ip_kind(ip: str) -> str:
     return "custom"
 
 
+def _auth_domain_problems(kind_of: dict) -> list:
+    """Домены входа, которые резолвятся НЕ в Google.
+
+    Норма — настоящий Google: geo-провайдеры эти имена не подменяют (иначе
+    висит сплэш IDE, vezlin provider.rs NRPT_STUDIO/NRPT_AGENT). Поэтому
+    'google' здесь ожидаем и предупреждения не даёт; проблема — 'fail'
+    (вход не резолвится вообще) и 'custom' (вход ушёл на релей/подмену).
+    """
+    return [(h, kind_of[h]) for h in sorted(DOCTOR_AUTH_DOMAINS)
+            if kind_of.get(h) in ("fail", "custom", "other")]
+
+
+def _tcp_alive(host: str, port: int = 443, timeout: float = 2.0) -> bool:
+    """TCP-этап отдельно от DNS: релей/прокси может резолвиться и молчать."""
+    if not host:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+
 # Реальный отказ региона в логе language_server (замерено на живых логах
 # Desktop и IDE, обёртка у них разная, но хвост строки один):
 #   FAILED_PRECONDITION (code 400): User location is not supported for the API use.
@@ -2780,6 +2908,18 @@ _LS_REFUSAL_RE = re.compile(r"user location is not supported|unsupported_locatio
 _LS_PLANS_REFUSAL_RE = re.compile(
     r'refusal\s*=\s*"[^"\n]*not eligible|failure_kind\s*=\s*license_required', re.I)
 _LS_DETECTED_RE = re.compile(r'detected_location\\?":\s*\\?"([A-Z]{2})')
+# 402 Payment Required на обмене токена — вердикт Google по аккаунту/региону,
+# а не сломанный geo-DNS: запрос дошёл до oauth2 и получил ответ. В логе это
+# выглядит как `Post "https://oauth2.googleapis.com/token": Payment Required`
+# либо `status=402` рядом с oauth2.
+_LS_TOKEN_402_RE = re.compile(r'(?<!\d)402(?!\d)')
+
+
+def _is_token_402(line: str) -> bool:
+    low = line.lower()
+    if "oauth2" not in low:
+        return False
+    return "payment required" in low or _LS_TOKEN_402_RE.search(low) is not None
 
 
 def _scan_ls_log(text: str):
@@ -2788,17 +2928,29 @@ def _scan_ls_log(text: str):
     verdict = detail = last_ts = None
     count = 0
     plans_seen = False
+    token_seen = False
     m = _LS_DETECTED_RE.search(text)
     if m:
         verdict = "location-block"
         detail = m.group(1)
     for line in text.splitlines():
         low = line.lower()
+        if _is_token_402(line):
+            tm = re.search(r'([EWI])(\d{4}) (\d{2}:\d{2}:\d{2})', line)
+            if tm:
+                last_ts = f"{tm.group(2)} {tm.group(3)}"
+            verdict = "token-402"
+            detail = "402"
+            if not token_seen:
+                count += 1
+                token_seen = True
+            continue
         if _LS_PLANS_REFUSAL_RE.search(line):
             tm = re.search(r'([EWI])(\d{4}) (\d{2}:\d{2}:\d{2})', line)
             if tm:
                 last_ts = f"{tm.group(2)} {tm.group(3)}"
-            verdict = "location-block"
+            if verdict != "token-402":
+                verdict = "location-block"
             if detail is None:
                 detail = "plans-refusal"
             if not plans_seen:
@@ -2899,6 +3051,11 @@ def cmd_doctor() -> int:
               f"последняя: {last_ts}")
         for lp in logs:
             print(f"      лог: {lp}")
+    elif verdict == "token-402":
+        print(f"  [!] 402 Payment Required на обмене токена, повторов: {count}, "
+              f"последняя: {last_ts} — виноват аккаунт/регион, не DNS")
+        for lp in logs:
+            print(f"      лог: {lp}")
     elif count:
         print(f"  ошибки доступа к API: {count} (последняя: {last_ts})")
         for lp in logs:
@@ -2926,23 +3083,47 @@ def cmd_doctor() -> int:
     for host, ip in resolved:
         kind = _ip_kind(ip) if ip else "fail"
         kind_of[host] = kind
-        mark = {"google": "напрямую (geo-DNS не покрывает!)", "custom": "geo/прокси",
+        mark = {"google": "напрямую", "custom": "geo/прокси",
                 "other": "неопознанный IP", "fail": "не резолвится"}[kind]
-        warn = "  [!]" if kind in ("google", "fail") and host in DOCTOR_AUTH_DOMAINS else ""
+        # Домены входа ДОЛЖНЫ идти в Google: так geo-провайдеры и работают,
+        # иначе подмена ломает вход. Предупреждаем только об отказе/подмене.
+        warn = "  [!]" if (host in DOCTOR_AUTH_DOMAINS and kind != "google") else ""
         print(f"  {host:35} -> {ip or '-':16} {mark}{warn}")
 
-    auth_direct = [h for h in DOCTOR_AUTH_DOMAINS if kind_of.get(h) in ("google", "fail")]
+    # TCP-этап: резолвится != доступен. Релей может молчать по 443.
+    dead = []
+    for host, ip in resolved:
+        if not ip or kind_of.get(host) == "google":
+            continue
+        if not _tcp_alive(ip, 443, timeout=2.0):
+            dead.append((host, ip))
+    for host, ip in dead:
+        print(f"  [!] {host:35} -> {ip:16} нет TCP:443 (релей недоступен)")
+
+    auth_problems = _auth_domain_problems(kind_of)
     api_custom = any(kind_of.get(h) == "custom" for h in DOCTOR_DOMAINS
                      if h not in DOCTOR_AUTH_DOMAINS)
 
     print("\nИтог:")
-    if verdict == "location-block":
-        if auth_direct:
-            print("  [!] Geo-DNS покрывает API-домены, но домены входа "
-                  f"({', '.join(sorted(auth_direct))}) идут напрямую — Google видит "
-                  "реальный регион в токенах/входе и блокирует аккаунт.")
-            print("      Варианты: попросить провайдера geo-DNS покрыть эти домены, "
-                  "либо включить VPN на всю систему (или https_proxy для LS).")
+    if verdict == "token-402":
+        print("  [!] oauth2.googleapis.com/token ответил 402 Payment Required — "
+              "это вердикт Google по аккаунту/региону, а не сломанный geo-DNS:")
+        print("      запрос дошёл до Google, поэтому покрывать oauth2 в geo-DNS "
+              "не нужно и вредно (ломает вход).")
+        print("      Что делать: VPN на всю систему с чистым IP, либо аккаунт "
+              "из поддерживаемого региона.")
+        rc = 1
+    elif verdict == "location-block":
+        if auth_problems:
+            hosts = ", ".join(f"{h} ({k})" for h, k in auth_problems)
+            print(f"  [!] Домены входа не идут в Google: {hosts}.")
+            print("      Это не «geo-DNS не покрывает»: подмена/отказ на входе "
+                  "ломает токен и сплэш. Верни этим именам настоящий Google "
+                  "(или включи VPN на всю систему).")
+        elif dead:
+            hosts = ", ".join(h for h, _ in dead)
+            print(f"  [!] DNS отвечает, но нет TCP:443 до {hosts} — релей "
+                  "недоступен. Смени узел/DNS-провайдер или включи VPN.")
         elif api_custom:
             print("  [!] Все домены покрыты geo-DNS, но сервер всё равно видит "
                   f"регион {detail or '?'}: вероятно, Google определяет выходной IP "
@@ -2953,9 +3134,16 @@ def cmd_doctor() -> int:
             print("  [!] Сервер отказал по региону, хотя DNS покрытие выглядит "
                   "нормальным: нужен VPN на всю систему или https_proxy для LS.")
         rc = 1
+    elif dead:
+        print(f"  [!] Нет TCP:443 до релея ({', '.join(h for h, _ in dead)}): "
+              "API-домены не доедут. Смени узел/DNS-провайдер.")
+        rc = 1
     elif not logs:
         print("  Лога нет — запусти Antigravity, воспроизведи проблему и повтори doctor.")
-    elif rc == 0:
+    elif rc:
+        print(f"  Сеть в порядке, но клиент не пропатчен — сначала: "
+              f"{TOOL_NAME} unlock all")
+    else:
         print("  Проблем не видно: клиент пропатчен, в логе ошибок региона нет, "
               "DNS настроен.")
     return rc
