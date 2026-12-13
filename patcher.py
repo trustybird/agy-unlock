@@ -1657,6 +1657,9 @@ def scan_manager(path: Path):
     rst, _n = rename_state(data)
     if rst != "unknown":
         results["rename"] = (rst, None)
+    lst, _ln = license_rename_state(data)
+    if lst != "unknown":
+        results["license-rename"] = (lst, None)
     if not results:
         return ("unknown", {}, {})
     states = {v[0] for v in results.values()}
@@ -2246,7 +2249,8 @@ def do_unlock(target_path: Path, if_needed: bool = False, plans: bool = True) ->
         jobs += [(off, [(d, b)], f"eligibility ({resolved['elig'][2]})")
                  for d, b in _fixes_for("mgr_x64_elig", resolved["elig"][2])]
     rename_needed = rename_state(data)[0] in ("unpatched", "partial")
-    if not jobs and not rename_needed:
+    license_needed = license_rename_state(data)[0] in ("unpatched", "partial")
+    if not jobs and not rename_needed and not license_needed:
         if if_needed:
             base = _already_patched(target_path)
             return _unlock_plans_after(target_path, base) if plans else base
@@ -2264,6 +2268,8 @@ def do_unlock(target_path: Path, if_needed: bool = False, plans: bool = True) ->
             new = bytes(ba)
     if rename_needed:
         new, _cnt = _apply_rename(new)
+    if license_needed:
+        new, _cnt = _apply_license_rename(new)
     werr = _mac_write(target_path, new)
     if werr:
         return werr
