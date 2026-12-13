@@ -20,10 +20,13 @@ sys.modules[_spec.name] = p
 _spec.loader.exec_module(p)
 
 PAD = b"\x90" * 64
-AUTH_PATCHED = bytes.fromhex("c64008019090488b042448894860")
+AUTH_PATCHED = bytes.fromhex("c64008019090488b04249048899060")
 RENAME_PATCHED = b"inexigible"
 PLANS_ORIG = bytes.fromhex("837a60010f1f40000f852f040000")
 PLANS_PATCHED = bytes.fromhex("837a60010f1f4000909090909090")
+AUTH_ORIG = bytes.fromhex("807808007402488b04249048899060")
+RENAME_ORIG = b'json:"ineligible,omitempty"'
+RENAME_PATCHED = b'json:"inexigible,omitempty"'
 
 
 def _synthetic(plans=PLANS_ORIG):
@@ -65,6 +68,15 @@ class UnlockPlansTests(unittest.TestCase):
         result, data = self._run_unlock(content, plans=False)
         self.assertEqual(result, "already-patched")
         self.assertEqual(data, content)
+
+
+    def test_fresh_unlock_applies_main_gates_and_plans(self):
+        content = PAD + AUTH_ORIG + PAD + RENAME_ORIG + PAD + PLANS_ORIG + PAD
+        result, data = self._run_unlock(content)
+        self.assertTrue(result.startswith("patched;plans"), result)
+        self.assertIn(AUTH_PATCHED, data)
+        self.assertIn(RENAME_PATCHED, data)
+        self.assertIn(PLANS_PATCHED, data)
 
 
 class UnlockCliTests(unittest.TestCase):
