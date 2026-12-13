@@ -36,6 +36,17 @@ PLANS_LINE = (
     'not eligible for Antigravity, because it is not currently available in your '
     'location."'
 )
+# Реальный лог macOS arm64 (2.40) уже ПОСЛЕ нашего rename: клиент пишет
+# licenxe_required, а не license_required. Если doctor ищет только исходное
+# имя, у пропатченного пользователя отказ «не виден».
+PATCHED_PLANS_LINE = (
+    'ERROR: logging before google.Init: E1213 19:46:54.760303 521 '
+    'login_telemetry.go:435] [auth-login] attempt=1 done browser_open_result=started '
+    'browser_open_via=open_start error_kind=licenxe_required error_stage=validate '
+    'failure_kind=licenxe_required last_step=code_exchanged listener_mode=dual_stack '
+    'loopback_conn=callback_hit ms_code_exchanged=5651 ms_to_callback=5530 '
+    'ms_total=6391 outcome=error session_mode=loopback'
+)
 
 
 class Token402Tests(unittest.TestCase):
@@ -53,6 +64,11 @@ class Token402Tests(unittest.TestCase):
 
     def test_plans_refusal_still_location_block(self):
         self.assertEqual(p._scan_ls_log(PLANS_LINE)[0], "location-block")
+
+    def test_patched_license_marker_is_plans_refusal(self):
+        verdict, detail, _count, _ts = p._scan_ls_log(PATCHED_PLANS_LINE)
+        self.assertEqual(verdict, "location-block")
+        self.assertEqual(detail, "plans-refusal")
 
 
 class AuthDomainExpectationTests(unittest.TestCase):
@@ -74,6 +90,31 @@ class AuthDomainExpectationTests(unittest.TestCase):
 
     def test_missing_domain_is_not_invented(self):
         self.assertEqual(p._auth_domain_problems({}), [])
+
+
+class DomainCoverageTests(unittest.TestCase):
+    def test_daily_cloudcode_is_probed(self):
+        # 2.40 грузит планы с daily-cloudcode-pa, а не с cloudcode-pa.
+        self.assertIn("daily-cloudcode-pa.googleapis.com", p.DOCTOR_DOMAINS)
+
+    def test_daily_cloudcode_is_not_a_login_domain(self):
+        self.assertNotIn("daily-cloudcode-pa.googleapis.com",
+                         p.DOCTOR_AUTH_DOMAINS)
+
+    def test_all_domains_direct_means_no_geo_dns(self):
+        kind_of = {h: "google" for h in p.DOCTOR_DOMAINS}
+        self.assertTrue(p._geo_dns_absent(kind_of))
+
+    def test_one_relayed_api_domain_means_geo_dns_present(self):
+        kind_of = {h: "google" for h in p.DOCTOR_DOMAINS}
+        kind_of["cloudcode-pa.googleapis.com"] = "custom"
+        self.assertFalse(p._geo_dns_absent(kind_of))
+
+    def test_login_domains_alone_do_not_count_as_geo_dns(self):
+        kind_of = {h: "google" for h in p.DOCTOR_DOMAINS}
+        for h in p.DOCTOR_AUTH_DOMAINS:
+            kind_of[h] = "custom"
+        self.assertTrue(p._geo_dns_absent(kind_of))
 
 
 class TcpProbeTests(unittest.TestCase):

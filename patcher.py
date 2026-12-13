@@ -96,7 +96,7 @@ import traceback
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.4.8-analog"
+VERSION = "2.4.9-analog"
 TOOL_NAME = "agy-unlock-analog"
 SIGPACK_FORMAT = 1
 
@@ -2797,6 +2797,7 @@ DOCTOR_DOMAINS = (
     "aicode.googleapis.com",
     "businessaicode.googleapis.com",
     "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
     "oauth2.googleapis.com",
     "accounts.google.com",
     "www.googleapis.com",
@@ -2885,6 +2886,16 @@ def _auth_domain_problems(kind_of: dict) -> list:
             if kind_of.get(h) in ("fail", "custom", "other")]
 
 
+def _geo_dns_absent(kind_of: dict) -> bool:
+    """Ни один API-домен не ушёл на релей: geo-DNS не настроен вовсе.
+
+    2.40 грузит планы с daily-cloudcode-pa, поэтому одного cloudcode-pa мало:
+    если провайдер покрывает только старое имя, покрытия фактически нет.
+    """
+    return not any(kind_of.get(h) == "custom" for h in DOCTOR_DOMAINS
+                   if h not in DOCTOR_AUTH_DOMAINS)
+
+
 def _tcp_alive(host: str, port: int = 443, timeout: float = 2.0) -> bool:
     """TCP-этап отдельно от DNS: релей/прокси может резолвиться и молчать."""
     if not host:
@@ -2906,8 +2917,11 @@ _LS_REFUSAL_RE = re.compile(r"user location is not supported|unsupported_locatio
 # Отказ планов 2.40: формулировка из plans.go:332 и дубль из login_telemetry.
 # В отличие от UNSUPPORTED_LOCATION, здесь нет кода страны — только refusal и
 # failure_kind=license_required. Две строки = одно событие, считаем один раз.
+# Уже пропатченный клиент пишет licenxe_required (наш rename), поэтому ловим
+# оба написания: иначе doctor «не видит» отказ у тех, кому он нужнее всего.
 _LS_PLANS_REFUSAL_RE = re.compile(
-    r'refusal\s*=\s*"[^"\n]*not eligible|failure_kind\s*=\s*license_required', re.I)
+    r'refusal\s*=\s*"[^"\n]*not eligible'
+    r'|(?:failure|error)_kind\s*=\s*licen[xs]e_required', re.I)
 _LS_DETECTED_RE = re.compile(r'detected_location\\?":\s*\\?"([A-Z]{2})')
 # 402 Payment Required на обмене токена — вердикт Google по аккаунту/региону,
 # а не сломанный geo-DNS: запрос дошёл до oauth2 и получил ответ. В логе это
@@ -3047,7 +3061,11 @@ def cmd_doctor() -> int:
     if not logs:
         print("  логи не найдены (запусти Antigravity и повтори)")
     elif verdict == "location-block":
-        where = f" (detected: {detail})" if detail else ""
+        where = ""
+        if detail == "plans-refusal":
+            where = " (plans.go: not eligible по локации)"
+        elif detail:
+            where = f" (detected: {detail})"
         print(f"  [!] сервер отказал по региону{where}, повторов: {count}, "
               f"последняя: {last_ts}")
         for lp in logs:
@@ -3131,6 +3149,13 @@ def cmd_doctor() -> int:
                   "прокси как запрещённый регион или смотрит на страну аккаунта.")
             print("      Сообщи провайдеру geo-DNS (вердыкт: detected_location="
                   f"{detail or '?'}); попробуй другой аккаунт или VPN с чистым IP.")
+        elif _geo_dns_absent(kind_of):
+            print("  [!] Сервер отказал по региону, а geo-DNS не настроен: ни один "
+                  "API-домен не ушёл на релей (все резолвятся в настоящий Google).")
+            print("      Клиентский патч это не снимает — сервер видит твой "
+                  "настоящий IP.")
+            print("      Что делать: geo-DNS с подменой (xbox-dns и аналоги) на всё "
+                  "устройство или VPN на всю систему, затем повтори doctor.")
         else:
             print("  [!] Сервер отказал по региону, хотя DNS покрытие выглядит "
                   "нормальным: нужен VPN на всю систему или https_proxy для LS.")
