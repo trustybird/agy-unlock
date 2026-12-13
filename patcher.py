@@ -517,6 +517,14 @@ def asar_restore(asar: Path) -> str:
 RENAME_FROM = b"ineligible"
 RENAME_TO = b"inexigible"
 
+# Второй гейт того же типа (2.40): поле license_required/licenseRequired
+# приходит от сервера и превращается в failure_kind=license_required.
+# Замены равной длины, чтобы не сдвинуть смещения и не сломать откат.
+LICENSE_RENAME_FROM = b"license_required"
+LICENSE_RENAME_TO = b"licenxe_required"
+LICENSE_JSON_FROM = b"licenseRequired"
+LICENSE_JSON_TO = b"licenxeRequired"
+
 # Структурные контексты: байты, которые в бинаре стоят непосредственно перед
 # именем protobuf-поля. Это точный признак, он не зависит от того, какие
 # строки случайно оказались рядом. В сборке 2.38.0 одно и то же поле даёт
@@ -531,6 +539,16 @@ _RENAME_STRUCT_PREFIXES = (
     (b"name=", "go-tag"),           # protobuf:"...,name=ineligible,proto3"
     (b"json=", "go-tag"),           # то же с явно заданным json-именем
     (b'json:"', "go-json-tag"),     # json:"ineligible,omitempty"
+)
+# У license_required другая длина: 16 name / 15 json_name. Тип
+# LicenseRequiredInfo (с заглавной L) намеренно не трогается.
+_LICENSE_RENAME_PREFIXES = (
+    (b"\x0a\x10", "proto-name"),
+    (b"name=", "go-tag"),
+)
+_LICENSE_JSON_PREFIXES = (
+    (b"\x52\x0f", "proto-json"),
+    (b"json=", "go-tag"),
 )
 
 # Запасной путь (эвристика): анкеры для проверки, что "ineligible" — это
@@ -573,16 +591,18 @@ def _is_disallowed_rename_adjacent(b: int) -> bool:
     return (0x30 <= b <= 0x39) or (0x41 <= b <= 0x5A) or (0x61 <= b <= 0x7A) or b == 0x5F
 
 
-def _rename_struct_kind(data: bytes, pos: int) -> str:
+def _rename_struct_kind(data: bytes, pos: int, prefixes=_RENAME_STRUCT_PREFIXES) -> str:
     """Структурный контекст вхождения ('proto-name', 'go-tag', ...) или ''."""
-    for prefix, kind in _RENAME_STRUCT_PREFIXES:
+    for prefix, kind in prefixes:
         start = pos - len(prefix)
         if start >= 0 and data[start:pos] == prefix:
             return kind
     return ""
 
 
-def _filter_rename_offsets(data: bytes, raw_offsets: list[int]) -> list[int]:
+def _filter_rename_offsets(data: bytes, raw_offsets: list[int],
+                           pattern: bytes = RENAME_FROM,
+                           prefixes=_RENAME_STRUCT_PREFIXES) -> list[int]:
     """Оставляет только вхождения, где `ineligible` — имя protobuf-поля.
 
     Слово должно быть целым. Дальше два независимых пути, достаточно любого:
@@ -596,7 +616,7 @@ def _filter_rename_offsets(data: bytes, raw_offsets: list[int]) -> list[int]:
     молча перестанет применяться."""
     if not raw_offsets:
         return []
-    pattern_len = len(RENAME_FROM)
+    pattern_len = len(pattern)
     file_len = len(data)
     win_size = 512
     accepted = []
@@ -606,7 +626,7 @@ def _filter_rename_offsets(data: bytes, raw_offsets: list[int]) -> list[int]:
             continue
         next_is_ident = (pos + pattern_len < file_len
                          and _is_disallowed_rename_adjacent(data[pos + pattern_len]))
-        kind = _rename_struct_kind(data, pos)
+        kind = _rename_struct_kind(data, pos, prefixes)
         if kind in _RENAME_DESC_KINDS:
             # границы строки заданы байтом длины, за ней — уже следующий тег
             ok = True
@@ -630,11 +650,10 @@ def _filter_rename_offsets(data: bytes, raw_offsets: list[int]) -> list[int]:
     return accepted
 
 
-def _scan_rename_offsets(data: bytes) -> list[int]:
-    """Находит все вхождения RENAME_FROM в данных."""
+def _scan_rename_offsets(data: bytes, pattern: bytes = RENAME_FROM) -> list[int]:
+    """Находит все вхождения шаблона в данных."""
     offsets = []
     start = 0
-    pattern = RENAME_FROM
     while True:
         idx = data.find(pattern, start)
         if idx == -1:
@@ -644,17 +663,18 @@ def _scan_rename_offsets(data: bytes) -> list[int]:
     return offsets
 
 
-def rename_state(data: bytes) -> tuple[str, int]:
+def rename_state(data: bytes, pattern: bytes = RENAME_FROM,
+                 to: bytes = RENAME_TO,
+                 prefixes=_RENAME_STRUCT_PREFIXES) -> tuple[str, int]:
     """('patched'|'unpatched'|'partial'|'unknown', сколько вхождений).
 
     unknown = ни того, ни другого слова: сборка, где поле переехало или
     названо иначе. Для байтовых гейтов это не приговор — считаем N/A.
 
     Учитываем только контекстно-подтверждённые вхождения."""
-    raw_from = _scan_rename_offsets(data)
-    n_to = data.count(RENAME_TO)
-    # Фильтруем вхождения ineligible
-    filtered_from = _filter_rename_offsets(data, raw_from)
+    raw_from = _scan_rename_offsets(data, pattern)
+    n_to = data.count(to)
+    filtered_from = _filter_rename_offsets(data, raw_from, pattern, prefixes)
     n_from = len(filtered_from)
     if n_from and n_to:
         return ("partial", n_from + n_to)
@@ -665,16 +685,40 @@ def rename_state(data: bytes) -> tuple[str, int]:
     return ("unknown", 0)
 
 
-def _apply_rename(data: bytes) -> tuple[bytes, int]:
+def _apply_rename(data: bytes, pattern: bytes = RENAME_FROM,
+                  to: bytes = RENAME_TO,
+                  prefixes=_RENAME_STRUCT_PREFIXES) -> tuple[bytes, int]:
     # Заменяем только контекстно-подтверждённые вхождения
-    raw_offsets = _scan_rename_offsets(data)
-    filtered = _filter_rename_offsets(data, raw_offsets)
+    raw_offsets = _scan_rename_offsets(data, pattern)
+    filtered = _filter_rename_offsets(data, raw_offsets, pattern, prefixes)
     if not filtered:
         return data, 0
     ba = bytearray(data)
     for off in filtered:
-        ba[off:off + len(RENAME_FROM)] = RENAME_TO
+        ba[off:off + len(pattern)] = to
     return bytes(ba), len(filtered)
+
+
+def license_rename_state(data: bytes) -> tuple[str, int]:
+    s1, n1 = rename_state(data, LICENSE_RENAME_FROM, LICENSE_RENAME_TO,
+                          _LICENSE_RENAME_PREFIXES)
+    s2, n2 = rename_state(data, LICENSE_JSON_FROM, LICENSE_JSON_TO,
+                          _LICENSE_JSON_PREFIXES)
+    if s1 == "unknown" and s2 == "unknown":
+        return ("unknown", 0)
+    if s1 == "patched" and s2 == "patched":
+        return ("patched", n1 + n2)
+    if s1 == "unpatched" and s2 == "unpatched":
+        return ("unpatched", n1 + n2)
+    return ("partial", n1 + n2)
+
+
+def _apply_license_rename(data: bytes) -> tuple[bytes, int]:
+    new, n1 = _apply_rename(data, LICENSE_RENAME_FROM, LICENSE_RENAME_TO,
+                            _LICENSE_RENAME_PREFIXES)
+    new, n2 = _apply_rename(new, LICENSE_JSON_FROM, LICENSE_JSON_TO,
+                            _LICENSE_JSON_PREFIXES)
+    return new, n1 + n2
 
 
 # --------------------------------------- signature packs + learn ---
