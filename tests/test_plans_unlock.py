@@ -5,10 +5,12 @@
 файл не является настоящим PE.
 """
 import importlib.util
+import io
 import pathlib
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 _PATCHER = pathlib.Path(__file__).resolve().parents[1] / "patcher.py"
@@ -63,6 +65,16 @@ class UnlockPlansTests(unittest.TestCase):
         result, data = self._run_unlock(content, plans=False)
         self.assertEqual(result, "already-patched")
         self.assertEqual(data, content)
+
+
+class UnlockCliTests(unittest.TestCase):
+    def test_no_plans_flag_is_forwarded(self):
+        with mock.patch.object(p, "autoupdate_check"), \
+                mock.patch.object(p, "cmd_unlock", return_value=0) as unlock, \
+                redirect_stdout(io.StringIO()):
+            rc = p.main(["unlock", "manager", "--no-plans"])
+        self.assertEqual(rc, 0)
+        unlock.assert_called_once_with("manager", False, None, False)
 
 
 if __name__ == "__main__":

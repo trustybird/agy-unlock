@@ -2552,7 +2552,7 @@ def resolve_targets(sel: str, explicit: str | None) -> dict[str, Path]:
     return {}
 
 
-def cmd_unlock(sel: str, if_needed: bool, explicit: str | None):
+def cmd_unlock(sel: str, if_needed: bool, explicit: str | None, plans: bool = True):
     tmap = resolve_targets(sel, explicit)
     if explicit:
         p = Path(explicit)
@@ -2562,7 +2562,7 @@ def cmd_unlock(sel: str, if_needed: bool, explicit: str | None):
         elif kind == "cli":
             res = do_patch_cli(p)
         else:
-            res = do_unlock(p, if_needed)
+            res = do_unlock(p, if_needed, plans=plans)
         print(f"[*] {kind}: {p}\n    -> {res}")
         return 0 if patch_ok(res) else 1
     if not tmap:
@@ -2572,7 +2572,7 @@ def cmd_unlock(sel: str, if_needed: bool, explicit: str | None):
     for name, path in tmap.items():
         print(f"[*] {name}: {path}")
         if name == "manager":
-            res = do_unlock(path, if_needed=if_needed)
+            res = do_unlock(path, if_needed=if_needed, plans=plans)
         elif name == "cli":
             res = do_patch_cli(path)
         else:
@@ -3826,6 +3826,8 @@ def main(argv=None):
     p_u.add_argument("target", nargs="?", default="all", choices=["app", "manager", "cli", "ide", "all"])
     p_u.add_argument("--if-needed", action="store_true")
     p_u.add_argument("--path", default=None)
+    p_u.add_argument("--no-plans", action="store_false", dest="plans",
+                     help="не накладывать plans-гейт 2.40")
     p_r = sub.add_parser("restore", help="откатить")
     p_r.add_argument("target", nargs="?", default="all", choices=["app", "manager", "cli", "ide", "all"])
     p_r.add_argument("--path", default=None)
@@ -3870,7 +3872,7 @@ def main(argv=None):
         cmd_status(args.path)
         return 0
     if args.cmd == "unlock":
-        return cmd_unlock(args.target, args.if_needed, args.path)
+        return cmd_unlock(args.target, args.if_needed, args.path, args.plans)
     if args.cmd == "restore":
         return cmd_restore(args.target, args.path)
     if args.cmd == "sign":
