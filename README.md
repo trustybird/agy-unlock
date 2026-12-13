@@ -26,19 +26,22 @@
   старая архитектура распаковывается (`app.asar` → `app.asar.bak`,
   Electron предпочитает каталог `resources/app`), откат возвращает архив.
 - Перед изменением делает бэкап `<файл>.agybak`, откат — одной командой.
-- Если файл занят запущенным приложением — установщик сам останавливает
-  мешающие процессы (Antigravity.exe, language_server*, с выводом PID)
-  и не считает занятый `app.asar` «отсутствующим main.js».
+- Если файл занят запущенным приложением — патчер не считает занятый
+  `app.asar` «отсутствующим main.js», а честно говорит, что файл занят:
+  закройте Antigravity и повторите (установщик процессы НЕ глушит).
 - Байтовые гейты знают обе раскладки eligibility (`2.21` и сжатую `2.29`),
   а hasValidAuth — ещё и длинный disp32-хвост `language_server` 2.40;
   при неизвестном хвосте кадра — loose-кандидат из `learn` (только если он один).
 - Умеет переживать обновления:
   - `daemon` — фоновый автопатч после обновлений;
   - автообновление самого патчера: при запуске (не чаще раза в сутки) тихо
-    проверяет последний релиз на GitHub, скачивает и устанавливает свежую
-    версию; отключение — env `AGY_UNLOCK_NO_UPDATE=1`, ручная проверка —
-    командой `update`; ошибки проверки/установки и запуска Antigravity
-    пишутся только в лог-файл, в консоли — лишь путь к нему;
+    проверяет последний релиз на GitHub и ставит новую версию ТОЛЬКО после
+    проверки подписи (Ed25519-подписанный `manifest.txt` с SHA256 артефактов;
+    спецификация — `docs/release-verification.md`); без библиотеки
+    `cryptography` обновление не ставится вовсе; отключение — env
+    `AGY_UNLOCK_NO_UPDATE=1`, ручная проверка — командой `update`;
+    ошибки проверки/установки и запуска Antigravity пишутся только в
+    лог-файл, в консоли — лишь путь к нему;
   - экспериментальная подкоманда `plans` (только для теста на ПК с отказом
     unified sign-in): jne→nop в проверке планов language_server 2.40,
     с бэкапом `.preplansbak`; в обычный `unlock` не входит;
@@ -48,36 +51,62 @@
 - `doctor` — диагностика «пропатчено, но ineligible»: состояние патча,
   ошибки региона из лога language_server и какие домены Google уходят
   напрямую вместо geo-DNS.
-- Только стандартная библиотека Python, без телеметрии.
+- Сам патчинг — только стандартная библиотека Python, без телеметрии;
+  для установки/обновления и проверки подписи релиза дополнительно нужна
+  аудированная библиотека `cryptography` (`python -m pip install cryptography`).
 
 Важно: клиентский патч недостаточен сам по себе — Google проверяет регион
 ещё и на стороне сети, поэтому дополнительно нужен DNS с подменой геолокации.
 Без него доступ всё равно будет отклонён.
 
-## Установка и патчинг одной командой
+## Установка (только установка — патчинг отдельным шагом)
 
-Нужен Python 3.8+. Перед установкой закрой Antigravity.
+Нужны Python 3.8+ и библиотека `cryptography` (без неё релиз нельзя
+проверить, поэтому установка отказывает — fail-closed):
+
+```sh
+python -m pip install cryptography
+```
 
 Windows PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Ivan-Mor/agy-unlock/main/install.ps1 | iex
 ```
 
-Windows CMD:
+Windows CMD (это лишь обёртка, делегирующая в `install.ps1`):
 
 ```cmd
-curl -fsSL https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.cmd -o install.cmd && install.cmd && del install.cmd
+curl -fsSL https://raw.githubusercontent.com/Ivan-Mor/agy-unlock/main/install.cmd -o install.cmd && install.cmd && del install.cmd
 ```
 
 Linux / macOS:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Ivan-Mor/agy-unlock/main/install.sh | bash
 ```
 
-Скрипт сам найдёт приложения, сделает бэкапы и пропатчит. Больше ничего
-нажимать не нужно.
+Установщик ставит **только криптографически проверенный** `patcher.py`:
+подпись Ed25519 манифеста релиза, строгий формат манифеста, точное
+совпадание версии с тегом релиза, SHA256 артефакта, отказ даунгрейда.
+Локальный и скачанный артефакт проходят **одну и ту же** проверку —
+неподписанный файл не ставится ни при каких условиях (модель доверия и
+процедура прошивки ключа: `docs/release-verification.md`).
+
+**Патчер при этом НЕ запускается и процессы НЕ глушатся.** Установка
+ничего не меняет в Antigravity. Патчинг — отдельный шаг, который вы
+делаете сами (перед ним закройте Antigravity):
+
+```sh
+agy-unlock-analog            # интерактивное меню
+agy-unlock-analog status     # посмотреть состояние
+agy-unlock-analog unlock all    # пропатчить всё найденное
+```
+
+Офлайн-установка из локального каталога релиза: положите рядом с
+`install.ps1`/`install.sh` файлы `patcher.py`, `manifest.txt`,
+`manifest.sig` и укажите тег: `$env:AGY_ANALOG_RELEASE_TAG='vX.Y.Z'`
+(или `AGY_ANALOG_RELEASE_TAG=vX.Y.Z`). Правила проверки те же самые.
 
 ## macOS: особенности
 
@@ -139,9 +168,9 @@ agy-unlock-analog doctor
 Частые причины, по порядку проверки:
 
 1. **Приложение не перезапущено.** Патч пишется в файл, но уже запущенный
-   `language_server` продолжает работать со старым кодом. Установщик
-   останавливает бэкенд сам (`language_server`), но если Antigravity запускать
-   заново вручную — закрой его полностью и открой заново.
+   `language_server` продолжает работать со старым кодом. Закройте
+   Antigravity полностью (включая `language_server` в процессах) и откройте
+   заново.
 2. **На Apple Silicon работает только rename-гейт.** Байтовые гейты
    написаны под x86-64 и на arm64-бинаре не совпадут никогда. Архитектура
    видна в `agy-unlock-analog status` (`arch: arm64`). Если rename-гейт не
@@ -179,9 +208,14 @@ agy-unlock-analog unlock ide
   и/или выполните `agy-unlock-analog learn ide` (новые сигнатуры).
 - Если на скриншоте ошибка `mainjs-missing` — это **другой патчер**: в этом
   репозитории такого кода нет. Поставьте свежую версию отсюда:
-  `irm https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.ps1 | iex`.
+  `irm https://raw.githubusercontent.com/Ivan-Mor/agy-unlock/main/install.ps1 | iex`.
 
-Регресс-тесты (обработчик CRLF и rename-гейт): `python -m unittest discover -s tests -v`.
+Регресс-тесты (обработчик CRLF, rename-гейт, ASAR, версии, подпись релиза):
+`python -m unittest discover -s tests -v` — нужны Python 3.8+, библиотека
+`cryptography` и переменная `PYTHONIOENCODING=utf-8` в консолях с однобайтовой
+кодовой страницей (тесты выводят кириллицу). Тесты не трогают установленный
+Antigravity и не выходят в сеть (проверки подписи идут на ключах, созданных
+внутри самих тестов).
 
 Проверить состояние одной командой:
 
@@ -192,6 +226,11 @@ agy-unlock-analog doctor
 
 ## Готовый exe (без Python)
 
-Последняя сборка: https://github.com/trustybird/agy-unlock/releases/latest —
+Последняя сборка: https://github.com/Ivan-Mor/agy-unlock/releases/latest —
 файл `agy-unlock-analog.exe` (в старых релизах он называется
 `agy-unlock_vX.Y.Z.exe`). Скачай и запусти, меню всё покажет.
+
+Автообновление exe проверяет SHA256 из **подписанного** манифеста релиза
+(`manifest.txt` + `manifest.sig`, Ed25519) — digest из GitHub API не
+используется как основание доверия. Если у релиза нет подписанного
+манифеста или ключ не прошит в exe — обновление не ставится (fail-closed).

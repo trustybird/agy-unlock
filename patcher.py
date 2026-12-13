@@ -77,8 +77,10 @@ import py_compile
 import re
 import shutil
 import socket
+import stat
 import struct
 import sys
+import tempfile
 import time
 import traceback
 import urllib.request
@@ -378,39 +380,144 @@ def is_new_desktop_architecture(text: str) -> bool:
 
 
 # -- asar (формат архива Electron; подход confeden/Antigravity) --
+#
+# Лимиты распаковки (docs/asar: реальные архивы Antigravity — десятки тысяч
+# файлов, глубина < 20, суммарный объём = объёму payload без пересечений):
+_ASAR_MAX_ENTRIES = 200_000        # файлов в дереве
+_ASAR_MAX_DEPTH = 64               # вложенность каталогов
+_ASAR_MAX_SEGMENT = 255            # длина одного имени (граница ФС)
+_ASAR_TOTAL_FACTOR = 2             # суммарно извлекаем <= 2x payload...
+_ASAR_TOTAL_FLOOR = 64 * 1024 * 1024   # ...и минимум 64 МБ запаса
+# JSON-заголовок: верхняя граница ДО чтения. Худший случай для реальных
+# архивов Antigravity — _ASAR_MAX_ENTRIES записей, это порядка ~8 МиБ JSON;
+# 16 МиБ даёт двукратный запас, поэтому нормальные архивы не ломает.
+# Проверяется ДО f.read(): гигантский json_size при чтении был бы
+# allocation-DoS (read(n) аллоцирует под n байт до обнаружения EOF).
+_ASAR_MAX_HEADER_BYTES = 16 * 1024 * 1024
+# допустимые ключи записи asar (другие — отказ: строгая структура)
+_ASAR_KEYS = frozenset(("files", "size", "offset", "unpacked", "executable"))
+_ASAR_RESERVED = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + [f"COM{i}" for i in range(1, 10)]
+    + [f"LPT{i}" for i in range(1, 10)]
+)
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", None)
+# Полный fd-обход доступен на POSIX (Linux/macOS): open/stat/mkdir с dir_fd
+# и scandir(fd). На Windows dir_fd нет — используется handle-based обход с
+# FILE_FLAG_OPEN_REPARSE_POINT (см. _asar_copy_unpacked_win).
+_FD_TRAVERSAL = (
+    _O_NOFOLLOW
+    and os.open in getattr(os, "supports_dir_fd", frozenset())
+    and os.stat in getattr(os, "supports_dir_fd", frozenset())
+    and os.mkdir in getattr(os, "supports_dir_fd", frozenset())
+    and os.scandir in getattr(os, "supports_fd", frozenset())
+)
+
+
+def _asar_check_name(name) -> str:
+    """Имя записи asar: без разделителей, точек-суффиксов, reserved-имён."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("empty entry name")
+    if len(name) > _ASAR_MAX_SEGMENT:
+        raise ValueError(f"entry name too long: {name[:32]!r}")
+    if "/" in name or "\\" in name:
+        raise ValueError(f"separator in entry name: {name!r}")
+    if name in (".", ".."):
+        raise ValueError(f"dot entry: {name!r}")
+    if name.endswith(".") or name.endswith(" "):
+        raise ValueError(f"bad entry name (trailing dot/space): {name!r}")
+    if name.split(".")[0].upper() in _ASAR_RESERVED:
+        raise ValueError(f"reserved device name: {name!r}")
+    return name
+
+
+def _asar_int(node: dict, key: str, path: str) -> int:
+    """offset/size обязаны быть JSON-целым (bool/float/строки — отказ),
+    неотрицательными и в пределах payload архива."""
+    v = node.get(key)
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError(f"{key} of {path!r} is not an integer")
+    if v < 0:
+        raise ValueError(f"negative {key} in {path!r}")
+    return v
+
+
+def _asar_parse_header(f, head: bytes) -> tuple[int, int]:
+    """Общая проверка 16-байтового заголовка asar — ЕДИНАЯ для точечного
+    чтения (asar_read_entry_ex) и распаковки (asar_extract).
+
+    Возвращает (header_size, json_size). ValueError — отказ:
+    - заголовок короче 16 байт;
+    - json_size <= 0 (отрицательные/нулевые значения отбраковываются явно,
+      хотя u32 из struct.unpack не может быть отрицательным) или
+      json_size > _ASAR_MAX_HEADER_BYTES — ВСЁ ДО f.read(json_size);
+    - header_size < json_size + 8 (несогласованная пара полей);
+    - заявленный заголовок физически не помещается в архив
+      (8 + header_size больше фактического размера файла) — тоже до чтения.
+    """
+    if len(head) != 16:
+        raise ValueError("asar header too short")
+    _u1, header_size, _u2, json_size = struct.unpack("<IIII", head)
+    if json_size <= 0 or json_size > _ASAR_MAX_HEADER_BYTES:
+        raise ValueError(f"asar header JSON size out of bounds: {json_size}")
+    if header_size < json_size + 8:
+        raise ValueError("bad asar header (header_size < json_size + 8)")
+    try:
+        fsize = os.fstat(f.fileno()).st_size
+    except OSError:
+        fsize = None
+    if fsize is not None and 8 + header_size > fsize:
+        raise ValueError(
+            f"asar header does not fit the archive "
+            f"(8 + header_size = {8 + header_size} > file {fsize})")
+    return header_size, json_size
+
 
 def asar_read_entry_ex(asar: Path, rel_path: str) -> tuple[bytes | None, str | None]:
     """Читает файл из app.asar без распаковки. rel_path — через '/'.
 
     Возвращает (data, error). error: None | locked | missing | read-error:* |
     bad-archive:* | entry-missing. Отличать locked от entry-missing важно:
-    при запущенном Antigravity архив бывает занят и «main.js не найден» врёт."""
+    при запущенном Antigravity архив бывает занят и «main.js не найден» врёт.
+    offset/size записи проверяются СТРОГО: целые, неотрицательные, в
+    пределах фактического размера архива — до первого чтения."""
     import time
     last = None
     for attempt in range(3):
         try:
             import json as _json
             with asar.open("rb") as f:
-                head = f.read(16)
-                if len(head) != 16:
-                    return None, "bad-archive: header too short"
-                _u1, header_size, _u2, json_size = struct.unpack("<IIII", head)
-                if json_size <= 0 or header_size <= 0:
-                    return None, "bad-archive: bad header"
-                tree = _json.loads(f.read(json_size).decode("utf-8"))
+                header_size, json_size = _asar_parse_header(f, f.read(16))
+                js_data = f.read(json_size)
+                if len(js_data) != json_size:
+                    return None, "bad-archive: truncated header"
+                tree = _json.loads(js_data.decode("utf-8"))
                 node = tree
                 for part in rel_path.split("/"):
                     if not isinstance(node, dict):
                         return None, "entry-missing"
-                    node = node.get("files", {}).get(part)
-                # каталоги полезной нагрузки не несут; unpacked лежат на диске рядом
+                    files = node.get("files")
+                    if not isinstance(files, dict):
+                        return None, "entry-missing"
+                    node = files.get(part)
+                # каталогы полезной нагрузки не несут; unpacked лежат на диске рядом
                 if not isinstance(node, dict) or "files" in node or node.get("unpacked"):
                     return None, "entry-missing"
                 if "offset" not in node or "size" not in node:
                     return None, "entry-missing"
-                f.seek(8 + header_size + int(node["offset"]))
-                data = f.read(int(node["size"]))
-                if len(data) != int(node["size"]):
+                offset = _asar_int(node, "offset", rel_path)
+                size = _asar_int(node, "size", rel_path)
+                payload_len = asar.stat().st_size - (8 + header_size)
+                if offset + size > payload_len:
+                    return None, "bad-archive: entry out of bounds"
+                f.seek(8 + header_size + offset)
+                data = f.read(size)
+                if len(data) != size:
                     return None, "bad-archive: truncated entry"
                 return data, None
         except PermissionError:
@@ -433,56 +540,605 @@ def asar_read_entry(asar: Path, rel_path: str) -> bytes | None:
     return asar_read_entry_ex(asar, rel_path)[0]
 
 
+def _asar_validate_tree(tree, payload_len: int) -> list:
+    """Статическая проверка ВСЕГО дерева ДО записи на диск.
+    Возвращает [(offset, size, 'a/b/c'), ...]. Правила:
+    - files — только dict; entry не может быть и файлом, и каталогом;
+    - offset/size — целые >= 0, offset+size в пределах payload;
+    - имена без разделителей/traversal/reserved-имён, длина <= 255;
+    - конфликт имён без учёта регистра (цель — Windows);
+    - лимиты: количество записей, глубина, суммарный объём."""
+    entries = []
+
+    if not isinstance(tree, dict) or not isinstance(tree.get("files"), dict):
+        raise ValueError("asar root must be a directory")
+
+    def walk(node, path, depth):
+        if not isinstance(node, dict):
+            raise ValueError(f"node {path!r} is not an object")
+        unknown = set(node) - _ASAR_KEYS
+        if unknown:
+            raise ValueError(f"unknown keys {sorted(unknown)[:3]} in {path!r}")
+        files = node.get("files")
+        if files is not None:
+            if "offset" in node or "size" in node:
+                raise ValueError(f"{path!r} is both file and directory")
+            if not isinstance(files, dict):
+                raise ValueError(f"'files' of {path!r} is not an object")
+            if depth >= _ASAR_MAX_DEPTH:
+                raise ValueError("asar tree too deep")
+            lowered = set()
+            for name, child in files.items():
+                _asar_check_name(name)
+                if name.lower() in lowered:
+                    raise ValueError(
+                        f"case-insensitive name conflict: {name!r}")
+                lowered.add(name.lower())
+                walk(child, f"{path}/{name}" if path else name, depth + 1)
+            return
+        if node.get("unpacked"):
+            return  # лежит рядом в app.asar.unpacked
+        if "offset" not in node or "size" not in node:
+            raise ValueError(f"entry {path!r} without offset/size")
+        offset = _asar_int(node, "offset", path)
+        size = _asar_int(node, "size", path)
+        if offset + size > payload_len:
+            raise ValueError(
+                f"entry {path!r} exceeds payload "
+                f"(offset+size={offset + size} > {payload_len})")
+        if len(entries) >= _ASAR_MAX_ENTRIES:
+            raise ValueError("too many entries")
+        entries.append((offset, size, path))
+
+    walk(tree, "", 0)
+    total = sum(size for _o, size, _p in entries)
+    limit = max(_ASAR_TOTAL_FLOOR, payload_len * _ASAR_TOTAL_FACTOR)
+    if total > limit:
+        raise ValueError(
+            f"total extract size {total} exceeds limit {limit}")
+    return entries
+
+
+def _asar_check_unpacked_tree(unpacked: Path) -> str | None:
+    """Рекурсивно проверяет `.asar.unpacked` ДО копирования. Возвращает
+    None (чисто) или текст отказа. Это ТОЛЬКО fail-fast первая линия
+    (быстрый отказ по явно видимой ссылке) — границей безопасности она
+    НЕ является: безопасность копирования обеспечивает вторая линия,
+    _asar_copy_unpacked (проверка по открытому дескриптору).
+
+    Всё дерево (включая корень и каждый вложенный каталог/файл)
+    проверяется lstat'ом, ни одна ссылка не разыменовывается и не
+    читается:
+
+    - symbolic links — stat.S_ISLNK по lstat;
+    - Windows junctions и прочие reparse points (mount points и т.п.) —
+      атрибут FILE_ATTRIBUTE_REPARSE_POINT из lstat; это покрывает ВСЕ
+      типы reparse points, которые умает lstat на данной ФС. Если платформа
+      не предоставляет st_file_attributes (не-Windows), проверка
+      ограничивается symlink-обнаружением — junction'ов на POSIX нет, а
+      прочие reparse-подобные объекты за пределами наших возможностей;
+      полная защита от экзотических типов reparse points за пределами
+      lstat НЕ заявляется.
+    """
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", None)
+
+    def _is_link(cur: Path, st) -> bool:
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        if reparse_attr is not None \
+                and getattr(st, "st_file_attributes", 0) & reparse_attr:
+            return True
+        if hasattr(os.path, "isjunction") and os.path.isjunction(str(cur)):
+            return True
+        return False
+
+    try:
+        root_st = unpacked.lstat()
+    except OSError as e:
+        return f"cannot inspect .asar.unpacked: {e}"
+    if _is_link(unpacked, root_st):
+        return ".asar.unpacked itself is a link, refusing"
+    for dirpath, dirnames, filenames in os.walk(unpacked, followlinks=False):
+        for name in dirnames + filenames:
+            cur = Path(dirpath) / name
+            try:
+                st = cur.lstat()
+            except OSError as e:
+                return f"cannot inspect {name!r} in .asar.unpacked: {e}"
+            if _is_link(cur, st):
+                return f"symbolic link / reparse point refused: {name!r}"
+    return None
+
+
+def _write_all(fd: int, data: bytes, what: str) -> int:
+    """os.write МОЖЕТ записать меньше len(data) (частичная запись: сигналы,
+    дисковые лимиты, прерывания). Пишем в цикле до полного опустошения
+    буфера — ни один байт не теряется и не дублируется. Ноль, отрицательное
+    или не-целое в возврате — контролируемая ошибка ValueError.
+    Возвращает суммарно записанное количество байтов (== len(data))."""
+    view = memoryview(data)
+    total = 0
+    while total < len(data):
+        n = os.write(fd, view[total:])
+        if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
+            raise ValueError(
+                f"{what}: os.write returned {n!r} after {total} written "
+                "bytes")
+        total += n
+    return total
+
+
+def _asar_unpacked_is_link_stat(st) -> bool:
+    """Link-признак по результату lstat/fstat: POSIX symlink (S_IFLNK) или
+    Windows reparse point (junction, mount point, symlink) — атрибут
+    FILE_ATTRIBUTE_REPARSE_POINT."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if _REPARSE_ATTR is not None \
+            and getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR:
+        return True
+    return False
+
+
+def _asar_copy_unpacked_level_fd(src_fd: int, dst_dir: Path, rel: str):
+    """Один уровень дерева .asar.unpacked; src_fd — ОТКРЫТЫЙ дескриптор
+    каталога (O_DIRECTORY|O_NOFOLLOW), все обращения к детям — только
+    относительно dir_fd. Возвращает None или текст отказа."""
+    prefix = lambda name: f"{rel}/{name}" if rel else name  # noqa: E731
+    with os.scandir(src_fd) as it:
+        entries = [e.name for e in it]
+    for name in entries:
+        # lstat по dir_fd: тип объекта на момент проверки; подмена после
+        # проверки ловится на открытии (O_NOFOLLOW => ELOOP) и на fstat
+        st = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+        if _asar_unpacked_is_link_stat(st):
+            return f"symbolic link / reparse point refused: {prefix(name)!r}"
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                child_fd = os.open(name, os.O_RDONLY | _O_DIRECTORY
+                                   | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=src_fd)
+            except OSError:
+                return (f"symbolic link / reparse point refused: "
+                        f"{prefix(name)!r} (open)")
+            try:
+                fst = os.fstat(child_fd)
+                # тип объекта проверяется ПОСЛЕ открытия: открыт и прочитан
+                # будет только настоящий каталог
+                if not stat.S_ISDIR(fst.st_mode):
+                    return f"refused non-directory entry: {prefix(name)!r}"
+                ndst = dst_dir / name
+                try:
+                    os.mkdir(str(ndst))
+                except FileExistsError:
+                    # слияние каталогов — норма для Electron (часть файлов
+                    # модуля unpacked, часть в payload): в свежем tmp_dir
+                    # существовать может только созданный нами каталог
+                    if ndst.is_symlink() or not ndst.is_dir():
+                        return f"path conflict at {prefix(name)!r}"
+                err = _asar_copy_unpacked_level_fd(child_fd, ndst,
+                                                   prefix(name))
+                if err:
+                    return err
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(st.st_mode):
+            src = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK
+                          | _O_CLOEXEC, dir_fd=src_fd)
+            try:
+                fst = os.fstat(src)
+                if not stat.S_ISREG(fst.st_mode):
+                    return f"refused non-regular entry: {prefix(name)!r}"
+                dst = os.open(str(dst_dir / name),
+                              os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                              | _O_BINARY | _O_CLOEXEC)
+                try:
+                    while True:
+                        chunk = os.read(src, 1 << 20)
+                        if not chunk:
+                            break
+                        _write_all(dst, chunk, prefix(name))
+                finally:
+                    os.close(dst)
+            finally:
+                os.close(src)
+        else:
+            # fifo/сокет/устройство — не копируем
+            return f"refused non-regular entry: {prefix(name)!r}"
+    return None
+
+
+def _asar_copy_unpacked_fd(unpacked: Path, tmp_dir: Path):
+    try:
+        root_fd = os.open(str(unpacked), os.O_RDONLY | _O_DIRECTORY
+                          | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError:
+        return ".asar.unpacked itself is a link, refusing"
+    try:
+        fst = os.fstat(root_fd)
+        if _asar_unpacked_is_link_stat(fst) or not stat.S_ISDIR(fst.st_mode):
+            return ".asar.unpacked itself is a link, refusing"
+        return _asar_copy_unpacked_level_fd(root_fd, tmp_dir, "")
+    except OSError as e:
+        return f"cannot copy .asar.unpacked: {e}"
+    finally:
+        os.close(root_fd)
+
+
+# -- Windows: handle-based работа с reparse points (Stage 3.2) --
+#
+# os.walk НЕ используется для обхода недоверенного дерева: его обход идёт
+# по путям, и между проверкой компонента и входом в него объект может быть
+# заменён (junction/reparse point). Вместо этого КАЖДЫЙ компонент — корень
+# .asar.unpacked и каждая дочерняя запись — открывается CreateFileW с
+# FILE_FLAG_OPEN_REPARSE_POINT (последний компонент не разыменовывается),
+# а атрибуты и reparse tag читаются из ТОГО ЖЕ дескриптора
+# (GetFileInformationByHandleEx / FileAttributeTagInfo): проверка типа
+# атомарна открытию, «окна» между lstat и open нет вовсе.
+_WIN_KERNEL32 = None
+_WIN_GENERIC_READ = 0x80000000
+_WIN_SHARE_READ_WRITE = 0x1 | 0x2      # БЕЗ FILE_SHARE_DELETE: пока наш
+#                                       дескриптор открыт, объект нельзя
+#                                       переименовать/удалить (пин объекта)
+_WIN_OPEN_EXISTING = 3
+_WIN_FLAG_BACKUP_SEMANTICS = 0x02000000        # разрешает открывать каталоги
+_WIN_FLAG_OPEN_REPARSE_POINT = 0x00200000     # НЕ разыменовывать reparse
+_WIN_FILE_ATTRIBUTE_TAG_INFO = 9
+_WIN_FILE_ATTRIBUTE_DIRECTORY = 0x10
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _win_kernel32():
+    """kernel32 с выставленными сигнатурами (кэшируется). restype HANDLE
+    обязателен: без него CreateFileW вернул бы усечённый 32-битный
+    handle на 64-битной Windows."""
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is not None:
+        return _WIN_KERNEL32
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD,
+                              wintypes.DWORD, ctypes.c_void_p,
+                              wintypes.DWORD, wintypes.DWORD,
+                              ctypes.c_void_p]
+    k.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    k.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    k.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    k.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    k.CloseHandle.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    _WIN_KERNEL32 = k
+    return k
+
+
+def _win_open_no_reparse(path) -> tuple:
+    """Открывает файл/каталог CreateFileW с FILE_FLAG_OPEN_REPARSE_POINT |
+    FILE_FLAG_BACKUP_SEMANTICS: reparse point последнего компонента НЕ
+    разыменовывается (это касается junctions, symlinks, mount points и
+    cloud-placeholder'ов). Возвращает (handle, attributes, reparse_tag),
+    где attributes/tag прочитаны из ОТКРЫТОГО дескриптора — проверка и
+    открытие происходят как одна операция, гонки между ними нет.
+    OSError при неудаче. Дескриптор закрывает вызывающий (_win_close) или
+    передаёт в msvcrt.open_osfhandle (тогда закрывается через os.close)."""
+    import ctypes
+    from ctypes import wintypes
+    k = _win_kernel32()
+    h = k.CreateFileW(str(path), _WIN_GENERIC_READ, _WIN_SHARE_READ_WRITE,
+                      None, _WIN_OPEN_EXISTING,
+                      _WIN_FLAG_BACKUP_SEMANTICS
+                      | _WIN_FLAG_OPEN_REPARSE_POINT, None)
+    # last error снимается НЕМЕДЛЕННО: любой следующий вызов WinAPI
+    # (в т.ч. CloseHandle) перезапишет его
+    err = ctypes.get_last_error()
+    # WinAPI при ошибке возвращает INVALID_HANDLE_VALUE, а НЕ NULL; ctypes
+    # с restype=c_void_p/HANDLE отдаёт его как беззнаковый 64-битный int
+    # (0xFFFFFFFFFFFFFFFF, truthy!) или как -1/None в других сборках —
+    # отвергаем все представления, иначе недействительный handle уйдёт
+    # в GetFileInformationByHandleEx
+    invalid_handle = wintypes.HANDLE(-1).value  # INVALID_HANDLE_VALUE
+    if h is None or h == 0 or h == invalid_handle or h == -1:
+        # 4-аргументная форма: исходный код CreateFileW попадает в
+        # e.winerror (3-аргументная оставляет winerror=None)
+        raise OSError(err, "CreateFileW failed", str(path), err)
+
+    class _FileAttributeTagInfo(ctypes.Structure):
+        _fields_ = [("FileAttributes", wintypes.DWORD),
+                    ("ReparseTag", wintypes.DWORD)]
+
+    info = _FileAttributeTagInfo()
+    if not k.GetFileInformationByHandleEx(
+            h, _WIN_FILE_ATTRIBUTE_TAG_INFO, ctypes.byref(info),
+            ctypes.sizeof(info)):
+        # last error ДО CloseHandle — CloseHandle его перезапишет
+        ex_err = ctypes.get_last_error()
+        k.CloseHandle(h)
+        raise OSError(ex_err, "GetFileInformationByHandleEx failed",
+                      str(path), ex_err)
+    return h, info.FileAttributes, info.ReparseTag
+
+
+def _win_final_path(h) -> str:
+    r"""Канонический путь (\\?\-префикс) ОТКРЫТОГО объекта по его
+    дескриптору — GetFinalPathNameByHandleW. Пока дескриптор открыт (без
+    FILE_SHARE_DELETE), объект нельзя переименовать или удалить, поэтому
+    путь стабилен и перечисление детей по нему относится к проверенному
+    объекту, даже если исходное имя подменено."""
+    import ctypes
+    k = _win_kernel32()
+    size = 1024
+    while True:
+        buf = ctypes.create_unicode_buffer(size)
+        n = k.GetFinalPathNameByHandleW(h, buf, size, 0)  # VOLUME_NAME_DOS
+        if n == 0:
+            raise OSError(ctypes.get_last_error(),
+                          "GetFinalPathNameByHandleW failed")
+        if n < size:
+            return buf.value
+        size = n + 1  # не влезло: n — требуемый размер
+
+
+def _win_close(h) -> None:
+    if h:
+        _win_kernel32().CloseHandle(h)
+
+
+def _asar_copy_unpacked_level_win(parent_final: str, dst_dir: Path,
+                                  rel: str) -> str | None:
+    """Один уровень дерева .asar.unpacked. Имена детей перечисляются по
+    каноническому пути запиненного родителя, но КАЖДЫЙ ребёнок затем
+    открывается с FILE_FLAG_OPEN_REPARSE_POINT и проверяется по его
+    собственному дескриптору: замена записи junction'ом (в т.ч. между
+    перечислением и открытием) даёт reparse tag != 0 и отказ — внешний
+    объект не открывается и не читается. None — ок, иначе текст отказа."""
+    with os.scandir(parent_final) as it:
+        names = [e.name for e in it]
+    for name in names:
+        child_rel = f"{rel}/{name}" if rel else name
+        h = None
+        try:
+            h, attrs, tag = _win_open_no_reparse(parent_final + "\\" + name)
+            if tag != 0 or attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT:
+                return (f"symbolic link / reparse point refused: "
+                        f"{child_rel!r}")
+            if attrs & _WIN_FILE_ATTRIBUTE_DIRECTORY:
+                child_final = _win_final_path(h)
+                ndst = dst_dir / name
+                try:
+                    os.mkdir(str(ndst))
+                except FileExistsError:
+                    # слияние каталогов payload + .unpacked — норма для
+                    # Electron; в свежем tmp_dir существовать может только
+                    # созданный нами каталог
+                    if ndst.is_symlink() or not ndst.is_dir():
+                        return f"path conflict at {child_rel!r}"
+                # рекурсия с ОТКРЫТЫМ дескриптором ребёнка: объект запинен,
+                # его нельзя подменить, пока мы копируем его содержимое
+                err = _asar_copy_unpacked_level_win(child_final, ndst,
+                                                    child_rel)
+                if err:
+                    return err
+            else:
+                # обычный файл: читаем из ТОГО ЖЕ дескриптора, у которого
+                # проверили reparse tag — второй re-resolution пути нет
+                import msvcrt
+                fd = msvcrt.open_osfhandle(h, os.O_RDONLY | _O_BINARY)
+                if fd == -1:
+                    return (f"cannot open {child_rel!r} "
+                            "in .asar.unpacked (osfhandle)")
+                h = None  # дескриптор теперь принадлежит fd
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        return f"refused non-regular entry: {child_rel!r}"
+                    dst = os.open(str(dst_dir / name),
+                                  os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                  | _O_BINARY | _O_CLOEXEC)
+                    try:
+                        while True:
+                            chunk = os.read(fd, 1 << 20)
+                            if not chunk:
+                                break
+                            _write_all(dst, chunk, child_rel)
+                    finally:
+                        os.close(dst)
+                finally:
+                    os.close(fd)  # закрывает и Windows handle
+        except OSError as e:
+            return f"cannot copy .asar.unpacked: {e}"
+        finally:
+            _win_close(h)
+    return None
+
+
+def _asar_copy_unpacked_win(unpacked: Path, tmp_dir: Path) -> str | None:
+    """Windows-ветка. Корень .asar.unpacked открывается и проверяется по
+    дескриптору В МОМЕНТ начала копирования — гонка между предварительной
+    проверкой (_asar_check_unpacked_tree) и копированием закрыта: если
+    корень успели подменить junction'ом, его reparse tag виден из
+    открытого дескриптора и копирование отказывает. Дальше — обход
+    уровнями через _asar_copy_unpacked_level_win.
+
+    ОСТАТОЧНЫЕ РИСКИ (честно, без имитации полноты):
+    - перечисление детей идёт по каноническому пути (GetFinalPathNameBy-
+      HandleW) уже открытого дескриптора; пин объекта и его предков
+      опирается на документированное поведение Windows — переименование/
+      удаление каталога запрещено, пока в его поддереве есть открытый
+      дескриптор, а у нашего дескриптора нет FILE_SHARE_DELETE. Сетевые и
+      нестандартные ФС могут эти гарантии не соблюдать;
+    - cloud-placeholder'ы (OneDrive и т.п.) несут reparse tag и потому
+      отвергаются — это fail-closed, не обходить."""
+    try:
+        h, attrs, tag = _win_open_no_reparse(str(unpacked))
+    except OSError as e:
+        return f"cannot open .asar.unpacked: {e}"
+    if tag != 0 or not attrs & _WIN_FILE_ATTRIBUTE_DIRECTORY:
+        _win_close(h)
+        return ".asar.unpacked itself is a link, refusing"
+    try:
+        root_final = _win_final_path(h)
+        return _asar_copy_unpacked_level_win(root_final, tmp_dir, "")
+    except OSError as e:
+        return f"cannot copy .asar.unpacked: {e}"
+    finally:
+        _win_close(h)
+
+
+def _asar_copy_unpacked(unpacked: Path, tmp_dir: Path) -> str | None:
+    """Копирует `.asar.unpacked` -> tmp_dir БЕЗ разыменования ссылок —
+    вторая линия защиты после `_asar_check_unpacked_tree` (та — fail-fast
+    до копирования, эта — безопасное копирование).
+
+    POSIX (_FD_TRAVERSAL): обход целиком относительно открытых дескрипторов
+    каталогов (dir_fd): файлы и подкаталоги открываются с O_NOFOLLOW,
+    тип объекта проверяется fstat'ом ПОСЛЕ открытия. Подмена любого
+    компонента между проверкой и открытием даёт ELOOP (symlink) или отказ
+    по типу — внешний объект не читается.
+
+    Windows: КАЖДЫЙ компонент (корень и каждая дочерняя запись) открывается
+    CreateFileW с FILE_FLAG_OPEN_REPARSE_POINT, атрибуты и reparse tag
+    читаются из ТОГО ЖЕ дескриптора — проверка типа атомарна открытию,
+    разыменования reparse points нет; файлы читаются из проверенного
+    дескриптора, каталоги перечисляются по каноническому пути запиненного
+    дескриптора. Детали и остаточные риски — _asar_copy_unpacked_win.
+
+    Прочие платформы (нет ни dir_fd, ни WinAPI): ОТКАЗ копировать
+    недоверенное дерево без безопасного механизма — имитация безопасности
+    повторным lstat не допускается.
+
+    Возвращает None (ок) или текст отказа/ошибки; вызывающий
+    (asar_extract) удаляет tmp_dir и ничего не публикует."""
+    if _FD_TRAVERSAL:
+        return _asar_copy_unpacked_fd(unpacked, tmp_dir)
+    if os.name == "nt":
+        return _asar_copy_unpacked_win(unpacked, tmp_dir)
+    return ("this platform provides neither dir_fd traversal nor the "
+            "Windows handle API; refusing to copy .asar.unpacked unsafely")
+
+
 def asar_extract(asar: Path, app_dir: Path) -> str | None:
     """Распаковывает app.asar в resources/app и переименовывает архив в .bak.
 
     Electron предпочитает resources/app, если каталог есть, поэтому патчить
-    можно распакованное, а .bak — исходное состояние. На любой ошибке
-    недописанный каталог удаляется, архив не трогается. None — ок."""
+    можно распакованное, а .bak — исходное состояние. None — ок.
+
+    Безопасность (см. tests/test_asar_security.py):
+    - ВСЁ дерево проверяется до первой записи на диск: типы offset/size,
+      их границы относительно фактического payload, структура, имена
+      (traversal/reserved/длина/регистр), лимиты записей/глубины/объёма;
+    - распаковка идёт во временный каталог рядом с архивом (mkdtemp),
+      публикация — единым переименованием; отказ публикует НИЧЕГО;
+    - файлы создаются только с O_CREAT|O_EXCL (никаких перезаписей и
+      записи через уже существующие symlink), каталоги создаются только
+      нами; app_dir-символическая ссылка отвергается;
+    - `.asar.unpacked` копируется БЕЗ разыменования ссылок двумя линиями:
+      (1) fail-fast lstat-обход всего дерева до копирования — symlinks,
+      junctions и любые reparse points запрещаются целиком; (2) безопасное
+      копирование, не полагающееся на предварительную проверку (TOCTOU):
+      POSIX — обход относительно dir_fd с O_NOFOLLOW и проверкой типа по
+      fstat открытого объекта; Windows — каждый компонент открывается с
+      FILE_FLAG_OPEN_REPARSE_POINT и проверяется по открытому дескриптору
+      (детали и остаточные риски — _asar_copy_unpacked_win). При отказе
+      временный каталог удаляется, ничего не публикуется;
+      _asar_copy_unpacked). При отказе временный каталог удаляется, ничего
+      не публикуется;
+    - JSON-заголовок валидируется общей `_asar_parse_header` ДО чтения
+      (лимит размера и физическое размещение в архиве)."""
+    if app_dir.is_symlink() or (hasattr(os.path, "isjunction")
+                                and os.path.isjunction(str(app_dir))):
+        return "asar-extract-error: app path is a symlink/junction, refusing"
     if app_dir.exists():
         return None
+    tmp_dir = None
     try:
         import json as _json
         with asar.open("rb") as f:
-            head = f.read(16)
-            if len(head) != 16:
-                raise ValueError("asar header too short")
-            _u1, header_size, _u2, json_size = struct.unpack("<IIII", head)
-            if json_size <= 0 or header_size <= 0:
-                raise ValueError("bad asar header")
-            tree = _json.loads(f.read(json_size).decode("utf-8"))
+            header_size, json_size = _asar_parse_header(f, f.read(16))
+            js_data = f.read(json_size)
+            if len(js_data) != json_size:
+                raise ValueError("asar header truncated")
+            tree = _json.loads(js_data.decode("utf-8"))
             base = 8 + header_size
+            payload_len = asar.stat().st_size - base
+            _asar_validate_tree(tree, payload_len)  # ВСЁ до записи на диск
 
-            def walk(node: dict, dest: Path) -> None:
+            tmp_dir = Path(tempfile.mkdtemp(
+                prefix=".asar-extract-", dir=str(asar.parent)))
+            created_dirs = set()
+
+            def ensure_dir(rel):
+                cur = tmp_dir
+                for seg in rel.split("/"):
+                    cur = cur / seg
+                    key = str(cur)
+                    if key in created_dirs:
+                        continue
+                    try:
+                        cur.mkdir()
+                    except FileExistsError:
+                        # в свежем tmp_dir ничего не должно существовать;
+                        # если существует — это конфликт имён или атака
+                        if cur.is_symlink() or not cur.is_dir():
+                            raise ValueError(
+                                f"path conflict at {seg!r}")
+                    created_dirs.add(key)
+                return cur
+
+            def walk(node, rel):
                 for name, child in node.get("files", {}).items():
-                    p = dest / name
                     if child.get("unpacked"):
                         continue  # лежат рядом в app.asar.unpacked
-                    if "files" in child:
-                        walk(child, p)
+                    if isinstance(child.get("files"), dict):
+                        walk(child, f"{rel}/{name}" if rel else name)
                         continue
-                    f.seek(base + int(child["offset"]))
-                    remaining = int(child["size"])
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    with p.open("wb") as out:
+                    offset = child["offset"]
+                    size = child["size"]
+                    target = ensure_dir(rel) / name
+                    fd = os.open(str(target),
+                                 os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                 | _O_BINARY)
+                    f.seek(base + offset)
+                    remaining = size
+                    try:
                         while remaining > 0:
                             chunk = f.read(min(remaining, 1 << 20))
                             if not chunk:
                                 raise ValueError("asar truncated")
-                            out.write(chunk)
+                            # os.write может записать часть буфера — пишем
+                            # до полного опустошения (_write_all)
+                            _write_all(fd, chunk, str(target.name))
                             remaining -= len(chunk)
+                    finally:
+                        os.close(fd)
 
-            walk(tree, app_dir)
-    except (OSError, ValueError, KeyError, UnicodeError) as e:
-        shutil.rmtree(app_dir, ignore_errors=True)
+            walk(tree, "")
+    except (OSError, ValueError, KeyError, UnicodeError, TypeError) as e:
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
         return f"asar-extract-error: {e}"
     unpacked = asar.with_name(asar.name + ".unpacked")
     if unpacked.is_dir():
-        try:
-            shutil.copytree(unpacked, app_dir, dirs_exist_ok=True)
-        except OSError as e:
-            shutil.rmtree(app_dir, ignore_errors=True)
-            return f"asar-unpacked-copy-error: {e}"
+        # 1-я линия: fail-fast lstat-обход ДО копирования
+        link_err = _asar_check_unpacked_tree(unpacked)
+        if link_err:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return f"asar-unpacked-copy-error: {link_err}"
+        # 2-я линия: копирование БЕЗ разыменования ссылок — не полагается
+        # на предварительную проверку как на единственную защиту (TOCTOU):
+        # POSIX — dir_fd/O_NOFOLLOW, тип проверяется при открытии; Windows —
+        # проверка по открытому дескриптору с OPEN_REPARSE_POINT
+        # (см. _asar_copy_unpacked)
+        copy_err = _asar_copy_unpacked(unpacked, tmp_dir)
+        if copy_err:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return f"asar-unpacked-copy-error: {copy_err}"
+    try:
+        os.replace(str(tmp_dir), str(app_dir))
+    except OSError as e:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return f"asar-publish-error: {e}"
     bak = asar.with_name(asar.name + ".bak")
     try:
         asar.rename(bak)
@@ -3110,7 +3766,7 @@ def _banner():
     print(_c(f"{TOOL_NAME} {VERSION}", "white"))
     print("+------------------------------+-------------------------------------+")
     print("| " + _c("Repo", "yellow") + "    " +
-          _c("github.com/trustybird/agy-unlock", "white") + "          |")
+          _c("github.com/Ivan-Mor/agy-unlock", "white") + "          |")
     print("+------------------------------+-------------------------------------+")
 
 
@@ -3458,32 +4114,308 @@ def cmd_plans(path=None, check_only=False) -> int:
 
 
 # ------------------------------------------------- autoupdate ---
-UPDATE_REPO = "trustybird/agy-unlock"
+UPDATE_REPO = "Ivan-Mor/agy-unlock"
 UPDATE_CHECK_INTERVAL = 24 * 3600
 UPDATE_ENV = "AGY_UNLOCK_NO_UPDATE"
 _DOWNLOAD_TOTAL_TIMEOUT = 180
 
 
+# =============================== release integrity ========================
+# Строгие версии, Ed25519-верификация манифеста релиза и хэши артефактов.
+#
+# Нормативная спецификация формата манифеста и границ: docs/release-verification.md.
+# Правила продублированы в tools/verify_release.py (встраивается в install.ps1 и
+# install.sh) — эквивалентность двух реализаций гарантируется не текстом, а
+# тестами: tests/test_manifest.py прогоняет ОДНИ И ТЕ ЖЕ fixtures через обе.
+#
+# КРИПТОГРАФИЯ: проверка подписи — только аудированная библиотека `cryptography`
+# (OpenSSL). Собственных реализаций кривой Ed25519 в этом файле НЕТ и fallback'а
+# на них НЕ ПРЕДУСМОТРЕНО: если библиотека не установлена — верификация
+# невозможна, установка/обновление отказывает (fail-closed).
+
+# ЗАГЛУШКА публичного ключа подписи релизов: 64 нуля. Это ЗАРЕЗЕРВИРОВАННОЕ
+# НЕВАЛИДНОЕ production-значение, а НЕ кодировка нейтральной точки Ed25519
+# (такие значения отвергаются и проверкой точки, но отказ от заглушки
+# обеспечивается ЯВНОЙ проверкой на placeholder ДО проверки подписи —
+# см. _release_verify). Пока ключ не заменён, установка и обновление
+# артефактов невозможны (fail-closed, fallback «для разработки» отсутствует
+# намеренно). Процедура замены —
+# docs/release-verification.md («Provisioning»). Ключ обязан быть заменён
+# ОДНОВРЕМЕННО здесь, в tools/verify_release.py, install.ps1 и install.sh;
+# tests/test_installer_scripts.py проверяет, что все копии совпадают.
+# Формат — литерал из 64 hex-символов, чтобы tools/sign_release.py мог
+# сверять все копии текстово.
+_RELEASE_PUBKEY_HEX = "0000000000000000000000000000000000000000000000000000000000000000"
+_RELEASE_PUBKEY_PLACEHOLDER_HEX = "00" * 32
+
+# Границы сети: манифест/подпись крошечные, артефакты — с запасом от
+# реальных размеров (patcher.py ~0.2 МБ, exe ~25 МБ). Значения — в spec.
+_RELEASE_MANIFEST_MAX_BYTES = 64 * 1024
+_RELEASE_SIG_MAX_BYTES = 1024
+_RELEASE_PY_MAX_BYTES = 8 * 1024 * 1024
+_RELEASE_EXE_MAX_BYTES = 256 * 1024 * 1024
+
+# Версии. Единый допустимый формат (см. spec):
+#   release tag:  vMAJOR.MINOR.PATCH          (например v2.4.6)
+#   VERSION:      MAJOR.MINOR.PATCH-analog    (внутренняя константа выше)
+# Компоненты — десятичные, без ведущих нулей, каждый <= 2^31-1 (переносимая
+# граница int32). Всё прочее (v1.2, v1.2.3-beta, v1.2.3+build, v1..3,
+# v1.x.3, пусто, пробелы, гигантские числа, ведущие нули) — ValueError,
+# а НЕ молчаливый ноль, как раньше.
+_VER_COMPONENT_MAX = 2 ** 31 - 1
+_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-analog)?$")
+_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
+
+
 def _ver_core(v) -> tuple:
-    s = str(v or "").strip()
-    if s[:1] in ("v", "V"):
-        s = s[1:]
-    s = s.split("-")[0]
+    """Строгое разбиение версии на (major, minor, patch).
+    'v' — опциональна, единственный допустимый суффикс — литерал '-analog'.
+    Некорректная версия — ValueError (раньше молча превращалась в 0)."""
+    s = str(v or "")
+    if not s or s != s.strip():
+        raise ValueError(f"invalid version: {v!r}")
+    m = _VERSION_RE.match(s)
+    if not m:
+        raise ValueError(f"invalid version: {v!r}")
     parts = []
-    for chunk in s.split("."):
-        try:
-            parts.append(int(chunk))
-        except ValueError:
-            parts.append(0)
-    return tuple(parts) or (0,)
+    for g in m.groups()[:3]:
+        if len(g) > 1 and g[0] == "0":
+            raise ValueError(f"invalid version (leading zero): {v!r}")
+        n = int(g)
+        if n > _VER_COMPONENT_MAX:
+            raise ValueError(f"invalid version (component too large): {v!r}")
+        parts.append(n)
+    return tuple(parts)
+
+
+def _tag_core(tag) -> tuple:
+    """Строгий разбор release tag: ТОЛЬКО 'vMAJOR.MINOR.PATCH' (формат тегов
+    этого проекта, см. git tag upstream). Для манифеста версия обязана быть
+    ровно таким тегом и совпадать с тегом релиза байт-в-байт."""
+    s = str(tag or "")
+    if not _TAG_RE.match(s):
+        raise ValueError(f"invalid release tag: {tag!r}")
+    return _ver_core(s)
 
 
 def _is_newer(latest, current) -> bool:
+    """latest строго больше current по (major, minor, patch).
+    Любая некорректная версия — ValueError (не «не новее»)."""
     a, b = _ver_core(latest), _ver_core(current)
-    n = max(len(a), len(b))
-    a += (0,) * (n - len(a))
-    b += (0,) * (n - len(b))
     return a > b
+
+
+# -- Ed25519 (только проверка; подписывание — офлайн-инструмент maintainer'а) --
+
+_ED25519_L = 2 ** 252 + 27742317777372353535851937790883648493
+_ED25519_P = 2 ** 255 - 19
+
+# Все кодировки точек малого порядка (порядок | 8), каноничные и известные
+# неканоничные варианты нейтральной точки. Подделка подписи под таким
+# «ключом» тривиальна (tests/test_ed25519.py реально строит подделку),
+# поэтому ключ отвергается ЦЕЛИКОМ ДО передачи в библиотеку. Список
+# выведен из определения кривой (см. derivation-тест в tests/test_ed25519.py).
+_ED25519_SMALL_ORDER_HEX = frozenset((
+    # нейтральная (0,1): каноничная и вариант с битом знака (некорректная
+    # sign bit при нулевом x)
+    "01" + "00" * 31,
+    "01" + "00" * 30 + "80",
+    # точки порядка 2: y=0 (обе каноничные) и y=p-1 (плюс вариант со знаком)
+    "00" * 32,
+    "00" * 31 + "80",
+    "ec" + "ff" * 30 + "7f",
+    "ec" + "ff" * 30 + "ff",
+    # порядок 4 и порядок 8
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+))
+
+
+def _ed25519_point_strict(enc: bytes, what: str) -> None:
+    """Кодировка точки Ed25519 обязана быть каноничной, а для ключа — ещё и
+    не малого порядка. Чисто целочисленные проверки без арифметики кривой."""
+    if len(enc) != 32:
+        raise ValueError(f"ed25519: {what}: bad length {len(enc)}")
+    h = enc.hex()
+    if h in _ED25519_SMALL_ORDER_HEX:
+        raise ValueError(f"ed25519: {what}: small-order/neutral point")
+    y = int.from_bytes(enc, "little") & ((1 << 255) - 1)
+    if y >= _ED25519_P:
+        raise ValueError(f"ed25519: {what}: non-canonical encoding")
+
+
+def _ed25519_verify(pub_hex: str, sig: bytes, msg: bytes) -> None:
+    """Строгая верификация Ed25519 (RFC 8032) через аудированную `cryptography`.
+    Любой дефект — ValueError; при отсутствии библиотеки — RuntimeError
+    (fail-closed, никаких собственных реализаций криптографии)."""
+    if not isinstance(pub_hex, str):
+        raise ValueError("ed25519: public key must be hex string")
+    try:
+        key = bytes.fromhex(pub_hex)
+    except ValueError:
+        raise ValueError("ed25519: public key is not valid hex") from None
+    if len(key) != 32:
+        raise ValueError(f"ed25519: public key length {len(key)} != 32")
+    if len(sig) != 64:
+        raise ValueError(f"ed25519: signature length {len(sig)} != 64")
+    _ed25519_point_strict(key, "public key")
+    _ed25519_point_strict(sig[:32], "R")
+    s = int.from_bytes(sig[32:], "little")
+    if s >= _ED25519_L:
+        raise ValueError("ed25519: S >= L")
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PublicKey,
+        )
+    except ImportError as e:
+        raise RuntimeError(
+            "release verification requires the `cryptography` library "
+            "(pip install cryptography); no fallback is permitted") from e
+    try:
+        Ed25519PublicKey.from_public_bytes(key).verify(sig, msg)
+    except Exception as e:
+        raise ValueError(f"ed25519: signature invalid: {type(e).__name__}") from e
+
+
+# -- манифест релиза (формат v1, спецификация docs/release-verification.md) --
+
+_MANIFEST_HEADER = "AGY-UNLOCK-MANIFEST v1"
+_MANIFEST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_MANIFEST_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_MANIFEST_MAX_PATH_SEGS = 8
+_WIN_RESERVED = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + [f"COM{i}" for i in range(1, 10)]
+    + [f"LPT{i}" for i in range(1, 10)]
+)
+
+
+def _manifest_check_name(name: str) -> None:
+    if len(name) > 255:
+        raise ValueError(f"manifest: name too long: {name!r}")
+    if "\\" in name:
+        raise ValueError(f"manifest: backslash in name {name!r}")
+    segs = name.split("/")
+    if len(segs) > _MANIFEST_MAX_PATH_SEGS:
+        raise ValueError(f"manifest: path too deep: {name!r}")
+    for seg in segs:
+        if not _MANIFEST_NAME_RE.match(seg):
+            raise ValueError(f"manifest: bad path segment {seg!r}")
+        if seg.endswith(".") or seg.endswith(" "):
+            raise ValueError(f"manifest: bad path segment {seg!r}")
+        if seg.split(".")[0].upper() in _WIN_RESERVED:
+            raise ValueError(f"manifest: reserved device name {seg!r}")
+
+
+def _manifest_parse(data: bytes, expected_tag=None) -> dict:
+    """Строгий разбор манифеста релиза. Возвращает
+    {'version': 'vX.Y.Z', 'files': {name: 'sha256:<hex64>'}}.
+    Никакого permissive parsing: любое нарушение — ValueError. Правила
+    идентичны tools/verify_release.py (эквивалентность — tests/test_manifest.py)."""
+    if len(data) > _RELEASE_MANIFEST_MAX_BYTES:
+        raise ValueError("manifest: too large")
+    if b"\x00" in data:
+        raise ValueError("manifest: NUL byte")
+    if data.startswith(b"\xef\xbb\xbf"):
+        raise ValueError("manifest: UTF-8 BOM")
+    if b"\r" in data:
+        raise ValueError("manifest: CR byte")
+    if not data.endswith(b"\n"):
+        raise ValueError("manifest: missing final LF")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"manifest: invalid UTF-8: {e}") from None
+    lines = text.split("\n")[:-1]
+    if not lines:
+        raise ValueError("manifest: empty")
+    if lines[0] != _MANIFEST_HEADER:
+        raise ValueError("manifest: bad header line")
+    version = None
+    files = {}
+    seen_lower = set()
+    for line in lines[1:]:
+        if not line:
+            raise ValueError("manifest: empty line")
+        if line != line.strip():
+            raise ValueError("manifest: whitespace padding on line")
+        if line.startswith("version: "):
+            if version is not None:
+                raise ValueError("manifest: duplicate version line")
+            version = line[len("version: "):]
+            _tag_core(version)  # строгая проверка формата тега
+        elif line.startswith("file: "):
+            rest = line[len("file: "):]
+            parts = rest.split(" ")
+            if len(parts) != 2:
+                raise ValueError(f"manifest: malformed file line: {rest!r}")
+            name, digest = parts
+            _manifest_check_name(name)
+            if name in files:
+                raise ValueError(f"manifest: duplicate file {name!r}")
+            if name.lower() in seen_lower:
+                raise ValueError(f"manifest: case-insensitive conflict {name!r}")
+            seen_lower.add(name.lower())
+            if not digest.startswith("sha256:"):
+                raise ValueError(f"manifest: bad digest prefix: {digest[:12]!r}")
+            if not _MANIFEST_SHA_RE.match(digest[len("sha256:"):]):
+                raise ValueError(f"manifest: bad sha256 for {name!r}")
+            files[name] = digest[len("sha256:"):]
+        else:
+            raise ValueError(f"manifest: unknown line: {line[:40]!r}")
+    if version is None:
+        raise ValueError("manifest: missing version line")
+    if not files:
+        raise ValueError("manifest: no file lines")
+    if expected_tag is not None and version != expected_tag:
+        raise ValueError(
+            f"manifest: version {version!r} != release tag {expected_tag!r}")
+    return {"version": version, "files": files}
+
+
+def _release_pubkey() -> str:
+    """Ключ, применяемый при проверке. Заглушка => fail-closed."""
+    if _RELEASE_PUBKEY_HEX == _RELEASE_PUBKEY_PLACEHOLDER_HEX:
+        raise RuntimeError(
+            "release signing public key is not provisioned "
+            "(see docs/release-verification.md); refusing unsigned artifacts")
+    return _RELEASE_PUBKEY_HEX
+
+
+def _release_verify(manifest_bytes: bytes, sig_bytes: bytes, expected_tag: str,
+                    provided: dict, required: list) -> dict:
+    """Полная проверка релиза: подпись манифеста Ed25519, строгий формат,
+    точное совпадение версии с тегом релиза, наличие required-записей и
+    совпадение SHA256 всех переданных файлов. Любое нарушение — ValueError.
+    Возвращает разобранный манифест. Сначала вызывайте с provided={} ДО
+    скачивания артефактов (подпись+формат+тег), затем сверяйте байты
+    через _release_verify_artifact."""
+    if len(sig_bytes) != 64:
+        raise ValueError(f"signature file: bad length {len(sig_bytes)}")
+    _ed25519_verify(_release_pubkey(), sig_bytes, manifest_bytes)
+    manifest = _manifest_parse(manifest_bytes, expected_tag=expected_tag)
+    for name in required:
+        if name not in manifest["files"]:
+            raise ValueError(f"manifest: required entry {name!r} missing")
+    for name, data in (provided or {}).items():
+        if name not in manifest["files"]:
+            raise ValueError(f"manifest: unexpected entry {name!r}")
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != manifest["files"][name]:
+            raise ValueError(f"{name}: sha256 mismatch")
+    return manifest
+
+
+def _release_verify_artifact(manifest: dict, name: str, data: bytes) -> None:
+    """Сверка СКАЧАННОГО артефакта с (уже проверенной) записью манифеста."""
+    if name not in manifest["files"]:
+        raise ValueError(f"manifest: unexpected entry {name!r}")
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != manifest["files"][name]:
+        raise ValueError(f"{name}: sha256 mismatch")
+
 
 
 def _update_due(state, now) -> bool:
@@ -3630,6 +4562,33 @@ def _download(url, dest, timeout=30, _open=None) -> bool:
         return False
 
 
+def _download_bytes(url, max_bytes, timeout=30, _open=None) -> bytes:
+    """Скачивание в память С ОГРАНИЧЕНИЕМ РАЗМЕРА и общим дедлайном.
+    Нарушение любого лимита — исключение (вызов ставит install в отказ).
+    Пустой ответ — тоже исключение: манифест/подпись не бывают пустыми."""
+    opener = _open or urllib.request.urlopen
+    req = urllib.request.Request(url, headers={"User-Agent": TOOL_NAME})
+    chunks = []
+    total = 0
+    with opener(req, timeout=timeout) as resp:
+        deadline = time.monotonic() + _DOWNLOAD_TOTAL_TIMEOUT
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError("download deadline exceeded")
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"download exceeds size limit ({total} > {max_bytes} bytes)")
+            chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        raise ValueError("download: empty response")
+    return data
+
+
 def _install_py_update(data: bytes, dest, expected_core: str) -> bool:
     dest = Path(dest)
     try:
@@ -3700,6 +4659,14 @@ def _cleanup_old_exe() -> None:
 
 
 def _install_update(release, _open=None, _errlog=None) -> bool:
+    """Установка обновления ТОЛЬКО после полной проверки релиза:
+    подписанный манифест (Ed25519, ключ прошит в код), строгий формат,
+    точное совпадание версии манифеста с тегом релиза, отказ даунгрейда,
+    SHA256 артефакта из подписанного манифеста. Манифест и подпись лежат
+    в git-дереве тега (raw.githubusercontent), поэтому работают и без
+    GitHub API (гео-фолбэк), и для exe-пути. Digest из GitHub API больше
+    НЕ является основанием доверия: это checksum из того же источника,
+    подписью он не является. Любое нарушение — отказ."""
     def _fail(msg):
         if _errlog is not None:
             _errlog.append(msg)
@@ -3707,43 +4674,57 @@ def _install_update(release, _open=None, _errlog=None) -> bool:
 
     try:
         tag = release.get("tag_name") or ""
-        core = ".".join(str(x) for x in _ver_core(tag))
+        latest_core = _tag_core(tag)  # строгий формат тега; иначе отказ
+        current_core = _ver_core(VERSION)
+        core = ".".join(str(x) for x in latest_core)
+        if not latest_core > current_core:
+            return _fail(f"downgrade refused: {tag} <= {VERSION}")
         opener = _open or urllib.request.urlopen
+        raw = f"https://raw.githubusercontent.com/{UPDATE_REPO}/{tag}"
+        manifest_bytes = _download_bytes(
+            f"{raw}/manifest.txt", _RELEASE_MANIFEST_MAX_BYTES,
+            _open=opener)
+        sig_bytes = _download_bytes(
+            f"{raw}/manifest.sig", _RELEASE_SIG_MAX_BYTES,
+            _open=opener)
         if getattr(sys, "frozen", False):
             asset = _release_asset(release, "agy-unlock-analog.exe")
-            url = asset.get("browser_download_url") if asset else None
-            if not url:
-                return _fail("exe asset not found in release")
-            digest = (asset.get("digest") or "").lower()
-            if not digest.startswith("sha256:"):
-                return _fail("exe asset without sha256 digest, refused")
+            url = (asset.get("browser_download_url") if asset else None) or \
+                f"https://github.com/{UPDATE_REPO}/releases/download/{tag}/agy-unlock-analog.exe"
+            name = "agy-unlock-analog.exe"
+        else:
+            url = f"{raw}/patcher.py"
+            name = "patcher.py"
+        # подпись + формат + точное совпадание tag — ДО скачивания артефакта
+        try:
+            manifest = _release_verify(manifest_bytes, sig_bytes, tag,
+                                       provided={}, required=[name])
+        except Exception as e:
+            return _fail(f"release verification failed: {e}")
+        if getattr(sys, "frozen", False):
+            data = _download_bytes(url, _RELEASE_EXE_MAX_BYTES, _open=opener)
+        else:
+            data = _download_bytes(url, _RELEASE_PY_MAX_BYTES, _open=opener)
+        try:
+            _release_verify_artifact(manifest, name, data)
+        except Exception as e:
+            return _fail(f"{name} verification failed: {e}")
+        if getattr(sys, "frozen", False):
             dest_exe = _self_path()
             tmp = dest_exe.with_name(dest_exe.name + ".new" + str(os.getpid()))
-            if not _download(url, tmp, _open=opener):
-                return _fail("exe download failed")
-            if _sha256_file(tmp) != digest[7:]:
+            try:
+                tmp.write_bytes(data)
+                if not _install_exe_update(tmp, dest_exe):
+                    return _fail("exe replace failed")
+            except Exception as e:
+                return _fail(f"exe install failed: {e!r}")
+            finally:
                 try:
                     tmp.unlink(missing_ok=True)
                 except Exception:
                     pass
-                return _fail("exe digest mismatch")
-            if not _install_exe_update(tmp, dest_exe):
-                return _fail("exe replace failed")
             return True
-        url = f"https://raw.githubusercontent.com/{UPDATE_REPO}/{tag}/patcher.py"
         dest = _self_path()
-        tmp = dest.with_name(dest.name + ".new" + str(os.getpid()))
-        if not _download(url, tmp, _open=opener):
-            return _fail("patcher.py download failed")
-        try:
-            data = tmp.read_bytes()
-        except Exception as e:
-            return _fail(f"patcher.py read failed: {e!r}")
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except Exception:
-                pass
         if not _install_py_update(data, dest, core):
             return _fail("patcher.py rejected (VERSION/compile check)")
         return True
@@ -3767,7 +4748,15 @@ def autoupdate_check(force=False, _open=None, _now=None) -> str:
                          ["fetch latest release failed"] + errs)
         return "error"
     tag = release.get("tag_name") or ""
-    if not _is_newer(tag, VERSION):
+    try:
+        latest_core = _tag_core(tag)      # строгий формат тега
+        current_core = _ver_core(VERSION)
+    except ValueError as e:
+        # некорректный тег релиза — ошибка, а не «у вас всё свежее»
+        _write_error_log(_autoupdate_error_path(),
+                         [f"bad release tag {tag!r}: {e}"])
+        return "error"
+    if not latest_core > current_core:
         return "up-to-date"
     if _install_update(release, _open=_open, _errlog=errs):
         return f"updated {tag}"

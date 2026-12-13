@@ -1,5 +1,10 @@
 """Тесты автообновления патчера: версии, троттлинг, установка, запуск.
 
+Обновление теперь требует подписанный манифест релиза (Ed25519, ключ прошит
+в patcher.py; см. docs/release-verification.md): digest из GitHub API
+больше не основание доверия. Манифесты в тестах подписаны ключами,
+сгенерированными внутри тестов.
+
 Запуск: python -m unittest discover -s tests -v
 """
 import hashlib
@@ -13,6 +18,10 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+)
 
 _PATCHER = pathlib.Path(__file__).resolve().parents[1] / "patcher.py"
 _spec = importlib.util.spec_from_file_location("patcher", _PATCHER)
@@ -78,9 +87,26 @@ def _release(tag="v9.9.9"):
         "assets": [{
             "name": "agy-unlock-analog.exe",
             "browser_download_url": "https://example.invalid/agy-unlock-analog.exe",
-            "digest": "sha256:" + "ab" * 32,
         }],
     }
+
+
+class _SignedRelease:
+    """Сборка подписанного релиза КЛЮЧОМ ИЗ ТЕСТА (не production):
+    manifest + sig + payload для диспетчера _open."""
+
+    def __init__(self, tag, files):
+        self.priv = Ed25519PrivateKey.from_private_bytes(os.urandom(32))
+        lines = ["AGY-UNLOCK-MANIFEST v1", "version: %s" % tag]
+        for name in sorted(files):
+            lines.append("file: %s sha256:%s"
+                         % (name, hashlib.sha256(files[name]).hexdigest()))
+        self.manifest = ("\n".join(lines) + "\n").encode("utf-8")
+        self.sig = self.priv.sign(self.manifest)
+
+    @property
+    def pub_hex(self):
+        return self.priv.public_key().public_bytes_raw().hex()
 
 
 def _opener(payload=None, exc=None):
@@ -102,7 +128,7 @@ class FetchLatestTests(unittest.TestCase):
         op = _opener(rel)
         got = p._fetch_latest_release(_open=op)
         self.assertEqual(got, rel)
-        self.assertIn("api.github.com/repos/trustybird/agy-unlock/releases/latest",
+        self.assertIn("api.github.com/repos/Ivan-Mor/agy-unlock/releases/latest",
                       op.calls[0][0].full_url)
         self.assertEqual(op.calls[0][1], 5)  # timeout доходит до opener
 
@@ -117,7 +143,7 @@ class FetchLatestTests(unittest.TestCase):
     def test_api_down_fallback_to_redirect_tag(self):
         class RedirectResp(_FakeResp):
             def geturl(self):
-                return "https://github.com/trustybird/agy-unlock/releases/tag/v9.9.9"
+                return "https://github.com/Ivan-Mor/agy-unlock/releases/tag/v9.9.9"
 
         def op(req, timeout=None):
             if "api.github.com" in req.full_url:
@@ -129,7 +155,6 @@ class FetchLatestTests(unittest.TestCase):
         asset = p._release_asset(got, "agy-unlock-analog.exe")
         self.assertTrue(asset["browser_download_url"].endswith(
             "/releases/download/v9.9.9/agy-unlock-analog.exe"))
-        self.assertNotIn("digest", asset)
 
 
 class ReleaseAssetTests(unittest.TestCase):
@@ -261,18 +286,29 @@ class ForcedInstallTests(unittest.TestCase):
         self.assertEqual(r, "up-to-date")
         self.assertEqual(len(op.calls), 1)
 
-    def test_forced_check_installs_py_payload(self):
+    def test_forced_check_installs_signed_py_payload(self):
+        """Полный happy-path: подписанный манифест, совпавший tag и SHA256
+        patcher.py — обновление ставится; .bak сохраняется."""
         with tempfile.TemporaryDirectory() as td:
             dest = pathlib.Path(td) / "patcher.py"
             dest.write_bytes(b"OLD\n")
             payload = _py_payload("9.9.9")
+            rel = _SignedRelease("v9.9.9", {"patcher.py": payload})
 
             def dispatch(req, timeout=None):
-                if "api.github.com" in req.full_url:
+                url = req.full_url
+                if "api.github.com" in url:
                     return _FakeResp(json.dumps(_release("v9.9.9")).encode("utf-8"))
-                return _FakeResp(payload)
+                if url.endswith("/manifest.txt"):
+                    return _FakeResp(rel.manifest)
+                if url.endswith("/manifest.sig"):
+                    return _FakeResp(rel.sig)
+                if url.endswith("/patcher.py"):
+                    return _FakeResp(payload)
+                raise AssertionError(f"unexpected url: {url}")
 
             with mock.patch.object(p, "_self_path", return_value=dest), \
+                    mock.patch.object(p, "_RELEASE_PUBKEY_HEX", rel.pub_hex), \
                     mock.patch.object(p, "_update_state_load", return_value={}), \
                     mock.patch.object(p, "_update_state_stamp"), \
                     mock.patch.dict(os.environ, {}, clear=True):
@@ -281,6 +317,125 @@ class ForcedInstallTests(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), payload)
             bak = dest.with_name(dest.name + ".bak")
             self.assertEqual(bak.read_bytes(), b"OLD\n")
+
+    def test_forced_check_refuses_bad_signature(self):
+        """Манифест подписан ЧУЖИМ ключом: patcher не обновляется."""
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "patcher.py"
+            dest.write_bytes(b"OLD\n")
+            payload = _py_payload("9.9.9")
+            rel = _SignedRelease("v9.9.9", {"patcher.py": payload})
+            wrong_key = _SignedRelease("v9.9.9", {"patcher.py": payload})
+
+            def dispatch(req, timeout=None):
+                url = req.full_url
+                if "api.github.com" in url:
+                    return _FakeResp(json.dumps(_release("v9.9.9")).encode("utf-8"))
+                if url.endswith("/manifest.txt"):
+                    return _FakeResp(rel.manifest)
+                if url.endswith("/manifest.sig"):
+                    return _FakeResp(rel.sig)
+                if url.endswith("/patcher.py"):
+                    return _FakeResp(payload)
+                raise AssertionError(f"unexpected url: {url}")
+
+            # манифест подписан rel, а «provisioned» ключ — wrong_key:
+            # подпись не должна сойтись
+            with mock.patch.object(p, "_self_path", return_value=dest), \
+                    mock.patch.object(p, "_RELEASE_PUBKEY_HEX",
+                                      wrong_key.pub_hex), \
+                    mock.patch.object(p, "_update_state_load", return_value={}), \
+                    mock.patch.object(p, "_update_state_stamp"), \
+                    mock.patch.object(p, "_write_error_log"), \
+                    mock.patch.dict(os.environ, {}, clear=True):
+                r = p.autoupdate_check(force=True, _open=dispatch, _now=self.NOW)
+            self.assertEqual(r, "error")
+            self.assertEqual(dest.read_bytes(), b"OLD\n")
+
+    def test_forced_check_refuses_hash_mismatch(self):
+        """Манифест подписан, но patcher.py не совпадает с SHA256 из него."""
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "patcher.py"
+            dest.write_bytes(b"OLD\n")
+            payload = _py_payload("9.9.9")
+            rel = _SignedRelease("v9.9.9", {"patcher.py": b"other bytes"})
+
+            def dispatch(req, timeout=None):
+                url = req.full_url
+                if "api.github.com" in url:
+                    return _FakeResp(json.dumps(_release("v9.9.9")).encode("utf-8"))
+                if url.endswith("/manifest.txt"):
+                    return _FakeResp(rel.manifest)
+                if url.endswith("/manifest.sig"):
+                    return _FakeResp(rel.sig)
+                if url.endswith("/patcher.py"):
+                    return _FakeResp(payload)
+                raise AssertionError(f"unexpected url: {url}")
+
+            with mock.patch.object(p, "_self_path", return_value=dest), \
+                    mock.patch.object(p, "_RELEASE_PUBKEY_HEX", rel.pub_hex), \
+                    mock.patch.object(p, "_update_state_load", return_value={}), \
+                    mock.patch.object(p, "_update_state_stamp"), \
+                    mock.patch.object(p, "_write_error_log"), \
+                    mock.patch.dict(os.environ, {}, clear=True):
+                r = p.autoupdate_check(force=True, _open=dispatch, _now=self.NOW)
+            self.assertEqual(r, "error")
+            self.assertEqual(dest.read_bytes(), b"OLD\n")
+
+    def test_forced_check_refuses_missing_manifest(self):
+        """manifest.txt недоступен (404): обновление отказывает, не падая."""
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "patcher.py"
+            dest.write_bytes(b"OLD\n")
+            payload = _py_payload("9.9.9")
+
+            def dispatch(req, timeout=None):
+                url = req.full_url
+                if "api.github.com" in url:
+                    return _FakeResp(json.dumps(_release("v9.9.9")).encode("utf-8"))
+                if url.endswith("/patcher.py"):
+                    return _FakeResp(payload)
+                raise OSError("404 not found")
+
+            with mock.patch.object(p, "_self_path", return_value=dest), \
+                    mock.patch.object(p, "_update_state_load", return_value={}), \
+                    mock.patch.object(p, "_update_state_stamp"), \
+                    mock.patch.object(p, "_write_error_log"), \
+                    mock.patch.dict(os.environ, {}, clear=True):
+                r = p.autoupdate_check(force=True, _open=dispatch, _now=self.NOW)
+            self.assertEqual(r, "error")
+            self.assertEqual(dest.read_bytes(), b"OLD\n")
+
+    def test_forced_check_refuses_oversized_manifest(self):
+        """manifest больше лимита (64 KiB) — отказ до каких-либо записей."""
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "patcher.py"
+            dest.write_bytes(b"OLD\n")
+            payload = _py_payload("9.9.9")
+            rel = _SignedRelease("v9.9.9", {"patcher.py": payload})
+            huge = rel.manifest + b"#" * (64 * 1024)
+
+            def dispatch(req, timeout=None):
+                url = req.full_url
+                if "api.github.com" in url:
+                    return _FakeResp(json.dumps(_release("v9.9.9")).encode("utf-8"))
+                if url.endswith("/manifest.txt"):
+                    return _FakeResp(huge)
+                if url.endswith("/manifest.sig"):
+                    return _FakeResp(rel.sig)
+                if url.endswith("/patcher.py"):
+                    return _FakeResp(payload)
+                raise AssertionError(f"unexpected url: {url}")
+
+            with mock.patch.object(p, "_self_path", return_value=dest), \
+                    mock.patch.object(p, "_RELEASE_PUBKEY_HEX", rel.pub_hex), \
+                    mock.patch.object(p, "_update_state_load", return_value={}), \
+                    mock.patch.object(p, "_update_state_stamp"), \
+                    mock.patch.object(p, "_write_error_log"), \
+                    mock.patch.dict(os.environ, {}, clear=True):
+                r = p.autoupdate_check(force=True, _open=dispatch, _now=self.NOW)
+            self.assertEqual(r, "error")
+            self.assertEqual(dest.read_bytes(), b"OLD\n")
 
 
 class ReadDeadlineTests(unittest.TestCase):
@@ -308,49 +463,106 @@ class StampOnAttemptTests(unittest.TestCase):
 
 
 class FrozenInstallTests(unittest.TestCase):
-    def _install(self, td, release, payload):
+    """exe-путь: доверие ТОЛЬКО подписанному манифесту (digest из GitHub
+    API больше не проверяется и не требуется)."""
+
+    EXE = b"NEWEXE"
+
+    def _install(self, td, rel, exe_bytes=None, release=None):
         dest = pathlib.Path(td) / "agy-unlock-analog.exe"
         dest.write_bytes(b"OLD")
+        exe_bytes = self.EXE if exe_bytes is None else exe_bytes
         calls = []
 
         def op(req, timeout=None):
-            calls.append(req)
-            return _FakeResp(payload)
+            calls.append(req.full_url)
+            url = req.full_url
+            if url.endswith("/manifest.txt"):
+                return _FakeResp(rel.manifest)
+            if url.endswith("/manifest.sig"):
+                return _FakeResp(rel.sig)
+            if "agy-unlock-analog.exe" in url:
+                return _FakeResp(exe_bytes)
+            raise AssertionError(f"unexpected url: {url}")
 
         with mock.patch.object(sys, "frozen", True, create=True), \
-                mock.patch.object(p, "_self_path", return_value=dest):
-            ok = p._install_update(release, _open=op)
+                mock.patch.object(p, "_self_path", return_value=dest), \
+                mock.patch.object(p, "_RELEASE_PUBKEY_HEX", rel.pub_hex):
+            ok = p._install_update(release or _release(), _open=op)
         return ok, dest, calls
 
-    def _rel(self, digest):
-        asset = {"name": "agy-unlock-analog.exe",
-                 "browser_download_url": "https://example.invalid/x.exe"}
-        if digest is not None:
-            asset["digest"] = digest
-        return {"tag_name": "v9.9.9", "assets": [asset]}
-
-    def test_no_digest_refused_before_download(self):
+    def test_signed_exe_installs(self):
         with tempfile.TemporaryDirectory() as td:
-            ok, dest, calls = self._install(td, self._rel(None), b"NEWEXE")
-            self.assertFalse(ok)
-            self.assertEqual(dest.read_bytes(), b"OLD")
-            self.assertEqual(calls, [])
+            rel = _SignedRelease("v9.9.9", {"agy-unlock-analog.exe": self.EXE})
+            ok, dest, _ = self._install(td, rel)
+            self.assertTrue(ok)
+            self.assertEqual(dest.read_bytes(), self.EXE)
+            self.assertEqual(dest.with_name(dest.name + ".old").read_bytes(),
+                             b"OLD")
 
-    def test_digest_mismatch_refused(self):
+    def test_wrong_signing_key_refused(self):
         with tempfile.TemporaryDirectory() as td:
-            wrong = "sha256:" + hashlib.sha256(b"OTHER").hexdigest()
-            ok, dest, _ = self._install(td, self._rel(wrong), b"NEWEXE")
+            rel = _SignedRelease("v9.9.9", {"agy-unlock-analog.exe": self.EXE})
+            other = _SignedRelease("v9.9.9", {"agy-unlock-analog.exe": self.EXE})
+            dest = pathlib.Path(td) / "agy-unlock-analog.exe"
+            dest.write_bytes(b"OLD")
+
+            def op(req, timeout=None):
+                url = req.full_url
+                if url.endswith("/manifest.txt"):
+                    return _FakeResp(rel.manifest)
+                if url.endswith("/manifest.sig"):
+                    return _FakeResp(rel.sig)
+                if "agy-unlock-analog.exe" in url:
+                    return _FakeResp(self.EXE)
+                raise AssertionError(f"unexpected url: {url}")
+
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(p, "_self_path", return_value=dest), \
+                    mock.patch.object(p, "_RELEASE_PUBKEY_HEX", other.pub_hex):
+                ok = p._install_update(_release(), _open=op)
             self.assertFalse(ok)
             self.assertEqual(dest.read_bytes(), b"OLD")
             self.assertEqual(list(pathlib.Path(td).glob("*.new*")), [])
 
-    def test_digest_match_installs(self):
+    def test_exe_hash_mismatch_refused(self):
         with tempfile.TemporaryDirectory() as td:
-            good = "sha256:" + hashlib.sha256(b"NEWEXE").hexdigest()
-            ok, dest, _ = self._install(td, self._rel(good), b"NEWEXE")
-            self.assertTrue(ok)
-            self.assertEqual(dest.read_bytes(), b"NEWEXE")
-            self.assertEqual(dest.with_name(dest.name + ".old").read_bytes(), b"OLD")
+            rel = _SignedRelease("v9.9.9", {"agy-unlock-analog.exe": b"OTHER"})
+            ok, dest, _ = self._install(td, rel, exe_bytes=self.EXE)
+            self.assertFalse(ok)
+            self.assertEqual(dest.read_bytes(), b"OLD")
+            self.assertEqual(list(pathlib.Path(td).glob("*.new*")), [])
+
+    def test_tag_mismatch_refused(self):
+        """manifest версии v8.8.8, релиз заявлен как v9.9.9 — отказ."""
+        with tempfile.TemporaryDirectory() as td:
+            rel = _SignedRelease("v8.8.8", {"agy-unlock-analog.exe": self.EXE})
+            ok, dest, calls = self._install(td, rel)
+            self.assertFalse(ok)
+            self.assertEqual(dest.read_bytes(), b"OLD")
+            self.assertEqual(list(pathlib.Path(td).glob("*.new*")), [])
+            # артефакт не должен скачиваться до сверки tag
+            self.assertFalse(any("agy-unlock-analog.exe" in u for u in calls))
+
+    def test_missing_manifest_refused_no_exe_download(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = pathlib.Path(td) / "agy-unlock-analog.exe"
+            dest.write_bytes(b"OLD")
+            calls = []
+
+            def op(req, timeout=None):
+                calls.append(req.full_url)
+                raise OSError("404 not found")
+
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(p, "_self_path", return_value=dest):
+                ok = p._install_update(_release(), _open=op)
+            self.assertFalse(ok)
+            self.assertEqual(dest.read_bytes(), b"OLD")
+            # манифест запрошен, но артефакт не качается до его проверки
+            self.assertEqual(calls, [
+                "https://raw.githubusercontent.com/Ivan-Mor/agy-unlock/"
+                "v9.9.9/manifest.txt"])
 
 
 class ExeRestoreTests(unittest.TestCase):
