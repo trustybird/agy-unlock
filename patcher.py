@@ -86,7 +86,7 @@ import traceback
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.4.5-analog"
+VERSION = "2.4.7-analog"
 TOOL_NAME = "agy-unlock-analog"
 SIGPACK_FORMAT = 1
 
@@ -1173,6 +1173,14 @@ def asar_restore(asar: Path) -> str:
 RENAME_FROM = b"ineligible"
 RENAME_TO = b"inexigible"
 
+# Второй гейт того же типа (2.40): поле license_required/licenseRequired
+# приходит от сервера и превращается в failure_kind=license_required.
+# Замены равной длины, чтобы не сдвинуть смещения и не сломать откат.
+LICENSE_RENAME_FROM = b"license_required"
+LICENSE_RENAME_TO = b"licenxe_required"
+LICENSE_JSON_FROM = b"licenseRequired"
+LICENSE_JSON_TO = b"licenxeRequired"
+
 # Структурные контексты: байты, которые в бинаре стоят непосредственно перед
 # именем protobuf-поля. Это точный признак, он не зависит от того, какие
 # строки случайно оказались рядом. В сборке 2.38.0 одно и то же поле даёт
@@ -1187,6 +1195,16 @@ _RENAME_STRUCT_PREFIXES = (
     (b"name=", "go-tag"),           # protobuf:"...,name=ineligible,proto3"
     (b"json=", "go-tag"),           # то же с явно заданным json-именем
     (b'json:"', "go-json-tag"),     # json:"ineligible,omitempty"
+)
+# У license_required другая длина: 16 name / 15 json_name. Тип
+# LicenseRequiredInfo (с заглавной L) намеренно не трогается.
+_LICENSE_RENAME_PREFIXES = (
+    (b"\x0a\x10", "proto-name"),
+    (b"name=", "go-tag"),
+)
+_LICENSE_JSON_PREFIXES = (
+    (b"\x52\x0f", "proto-json"),
+    (b"json=", "go-tag"),
 )
 
 # Запасной путь (эвристика): анкеры для проверки, что "ineligible" — это
@@ -1229,16 +1247,18 @@ def _is_disallowed_rename_adjacent(b: int) -> bool:
     return (0x30 <= b <= 0x39) or (0x41 <= b <= 0x5A) or (0x61 <= b <= 0x7A) or b == 0x5F
 
 
-def _rename_struct_kind(data: bytes, pos: int) -> str:
+def _rename_struct_kind(data: bytes, pos: int, prefixes=_RENAME_STRUCT_PREFIXES) -> str:
     """Структурный контекст вхождения ('proto-name', 'go-tag', ...) или ''."""
-    for prefix, kind in _RENAME_STRUCT_PREFIXES:
+    for prefix, kind in prefixes:
         start = pos - len(prefix)
         if start >= 0 and data[start:pos] == prefix:
             return kind
     return ""
 
 
-def _filter_rename_offsets(data: bytes, raw_offsets: list[int]) -> list[int]:
+def _filter_rename_offsets(data: bytes, raw_offsets: list[int],
+                           pattern: bytes = RENAME_FROM,
+                           prefixes=_RENAME_STRUCT_PREFIXES) -> list[int]:
     """Оставляет только вхождения, где `ineligible` — имя protobuf-поля.
 
     Слово должно быть целым. Дальше два независимых пути, достаточно любого:
@@ -1252,7 +1272,7 @@ def _filter_rename_offsets(data: bytes, raw_offsets: list[int]) -> list[int]:
     молча перестанет применяться."""
     if not raw_offsets:
         return []
-    pattern_len = len(RENAME_FROM)
+    pattern_len = len(pattern)
     file_len = len(data)
     win_size = 512
     accepted = []
@@ -1262,7 +1282,7 @@ def _filter_rename_offsets(data: bytes, raw_offsets: list[int]) -> list[int]:
             continue
         next_is_ident = (pos + pattern_len < file_len
                          and _is_disallowed_rename_adjacent(data[pos + pattern_len]))
-        kind = _rename_struct_kind(data, pos)
+        kind = _rename_struct_kind(data, pos, prefixes)
         if kind in _RENAME_DESC_KINDS:
             # границы строки заданы байтом длины, за ней — уже следующий тег
             ok = True
@@ -1286,11 +1306,10 @@ def _filter_rename_offsets(data: bytes, raw_offsets: list[int]) -> list[int]:
     return accepted
 
 
-def _scan_rename_offsets(data: bytes) -> list[int]:
-    """Находит все вхождения RENAME_FROM в данных."""
+def _scan_rename_offsets(data: bytes, pattern: bytes = RENAME_FROM) -> list[int]:
+    """Находит все вхождения шаблона в данных."""
     offsets = []
     start = 0
-    pattern = RENAME_FROM
     while True:
         idx = data.find(pattern, start)
         if idx == -1:
@@ -1300,17 +1319,18 @@ def _scan_rename_offsets(data: bytes) -> list[int]:
     return offsets
 
 
-def rename_state(data: bytes) -> tuple[str, int]:
+def rename_state(data: bytes, pattern: bytes = RENAME_FROM,
+                 to: bytes = RENAME_TO,
+                 prefixes=_RENAME_STRUCT_PREFIXES) -> tuple[str, int]:
     """('patched'|'unpatched'|'partial'|'unknown', сколько вхождений).
 
     unknown = ни того, ни другого слова: сборка, где поле переехало или
     названо иначе. Для байтовых гейтов это не приговор — считаем N/A.
 
     Учитываем только контекстно-подтверждённые вхождения."""
-    raw_from = _scan_rename_offsets(data)
-    n_to = data.count(RENAME_TO)
-    # Фильтруем вхождения ineligible
-    filtered_from = _filter_rename_offsets(data, raw_from)
+    raw_from = _scan_rename_offsets(data, pattern)
+    n_to = data.count(to)
+    filtered_from = _filter_rename_offsets(data, raw_from, pattern, prefixes)
     n_from = len(filtered_from)
     if n_from and n_to:
         return ("partial", n_from + n_to)
@@ -1321,16 +1341,40 @@ def rename_state(data: bytes) -> tuple[str, int]:
     return ("unknown", 0)
 
 
-def _apply_rename(data: bytes) -> tuple[bytes, int]:
+def _apply_rename(data: bytes, pattern: bytes = RENAME_FROM,
+                  to: bytes = RENAME_TO,
+                  prefixes=_RENAME_STRUCT_PREFIXES) -> tuple[bytes, int]:
     # Заменяем только контекстно-подтверждённые вхождения
-    raw_offsets = _scan_rename_offsets(data)
-    filtered = _filter_rename_offsets(data, raw_offsets)
+    raw_offsets = _scan_rename_offsets(data, pattern)
+    filtered = _filter_rename_offsets(data, raw_offsets, pattern, prefixes)
     if not filtered:
         return data, 0
     ba = bytearray(data)
     for off in filtered:
-        ba[off:off + len(RENAME_FROM)] = RENAME_TO
+        ba[off:off + len(pattern)] = to
     return bytes(ba), len(filtered)
+
+
+def license_rename_state(data: bytes) -> tuple[str, int]:
+    s1, n1 = rename_state(data, LICENSE_RENAME_FROM, LICENSE_RENAME_TO,
+                          _LICENSE_RENAME_PREFIXES)
+    s2, n2 = rename_state(data, LICENSE_JSON_FROM, LICENSE_JSON_TO,
+                          _LICENSE_JSON_PREFIXES)
+    if s1 == "unknown" and s2 == "unknown":
+        return ("unknown", 0)
+    if s1 == "patched" and s2 == "patched":
+        return ("patched", n1 + n2)
+    if s1 == "unpatched" and s2 == "unpatched":
+        return ("unpatched", n1 + n2)
+    return ("partial", n1 + n2)
+
+
+def _apply_license_rename(data: bytes) -> tuple[bytes, int]:
+    new, n1 = _apply_rename(data, LICENSE_RENAME_FROM, LICENSE_RENAME_TO,
+                            _LICENSE_RENAME_PREFIXES)
+    new, n2 = _apply_rename(new, LICENSE_JSON_FROM, LICENSE_JSON_TO,
+                            _LICENSE_JSON_PREFIXES)
+    return new, n1 + n2
 
 
 # --------------------------------------- signature packs + learn ---
@@ -2269,6 +2313,9 @@ def scan_manager(path: Path):
     rst, _n = rename_state(data)
     if rst != "unknown":
         results["rename"] = (rst, None)
+    lst, _ln = license_rename_state(data)
+    if lst != "unknown":
+        results["license-rename"] = (lst, None)
     if not results:
         return ("unknown", {}, {})
     states = {v[0] for v in results.values()}
@@ -2800,12 +2847,32 @@ def _apply_fixes(data: bytes, off: int, fixes) -> bytes:
     return bytes(ba)
 
 
-def do_unlock(target_path: Path, if_needed: bool = False) -> str:
+def _unlock_plans_after(target_path: Path, base: str) -> str:
+    """Донакладывает plans-гейт 2.40 поверх успешного unlock.
+
+    Сигнатура есть только в 2.40: её отсутствие — нормальный пропуск, не ошибка.
+    Результат сохраняет префикс base, чтобы patch_ok() по-прежнему видел успех.
+    """
+    try:
+        status, _off = _patch_plans_refusal(target_path)
+    except OSError as e:
+        return f"{base};plans-error:{e}"
+    if status == "patched":
+        return f"{base};plans"
+    if status == "already":
+        return f"{base};plans-already"
+    if status == "ambiguous":
+        return f"{base};plans-ambiguous"
+    return base
+
+
+def do_unlock(target_path: Path, if_needed: bool = False, plans: bool = True) -> str:
     st, res, _ = scan_manager(target_path)
     if st == "not-found":
         return "not-found"
     if st == "patched":
-        return _already_patched(target_path)
+        base = _already_patched(target_path)
+        return _unlock_plans_after(target_path, base) if plans else base
     if st.startswith(("ambiguous", "unknown")):
         return f"pattern-not-found:{st}"
     # partial или unpatched — патчим все unpatched-гейты
@@ -2838,9 +2905,11 @@ def do_unlock(target_path: Path, if_needed: bool = False) -> str:
         jobs += [(off, [(d, b)], f"eligibility ({resolved['elig'][2]})")
                  for d, b in _fixes_for("mgr_x64_elig", resolved["elig"][2])]
     rename_needed = rename_state(data)[0] in ("unpatched", "partial")
-    if not jobs and not rename_needed:
+    license_needed = license_rename_state(data)[0] in ("unpatched", "partial")
+    if not jobs and not rename_needed and not license_needed:
         if if_needed:
-            return _already_patched(target_path)
+            base = _already_patched(target_path)
+            return _unlock_plans_after(target_path, base) if plans else base
         return "pattern-not-found:no-unpatched-gates"
     if _locked_win(target_path):
         return "locked: close Antigravity first (file is busy), then retry"
@@ -2855,6 +2924,8 @@ def do_unlock(target_path: Path, if_needed: bool = False) -> str:
             new = bytes(ba)
     if rename_needed:
         new, _cnt = _apply_rename(new)
+    if license_needed:
+        new, _cnt = _apply_license_rename(new)
     werr = _mac_write(target_path, new)
     if werr:
         return werr
@@ -2862,7 +2933,8 @@ def do_unlock(target_path: Path, if_needed: bool = False) -> str:
     if st2 != "patched":
         return f"verify-failed:{st2}"
     serr = _mac_finalize(target_path)
-    return "patched" if not serr else f"patched:{serr}"
+    base = "patched" if not serr else f"patched:{serr}"
+    return _unlock_plans_after(target_path, base) if plans else base
 
 
 def do_patch_cli(target_path: Path) -> str:
@@ -3186,7 +3258,7 @@ def resolve_targets(sel: str, explicit: str | None) -> dict[str, Path]:
     return {}
 
 
-def cmd_unlock(sel: str, if_needed: bool, explicit: str | None):
+def cmd_unlock(sel: str, if_needed: bool, explicit: str | None, plans: bool = True):
     tmap = resolve_targets(sel, explicit)
     if explicit:
         p = Path(explicit)
@@ -3196,7 +3268,7 @@ def cmd_unlock(sel: str, if_needed: bool, explicit: str | None):
         elif kind == "cli":
             res = do_patch_cli(p)
         else:
-            res = do_unlock(p, if_needed)
+            res = do_unlock(p, if_needed, plans=plans)
         print(f"[*] {kind}: {p}\n    -> {res}")
         return 0 if patch_ok(res) else 1
     if not tmap:
@@ -3206,7 +3278,7 @@ def cmd_unlock(sel: str, if_needed: bool, explicit: str | None):
     for name, path in tmap.items():
         print(f"[*] {name}: {path}")
         if name == "manager":
-            res = do_unlock(path, if_needed=if_needed)
+            res = do_unlock(path, if_needed=if_needed, plans=plans)
         elif name == "cli":
             res = do_patch_cli(path)
         else:
@@ -3358,6 +3430,11 @@ def _ip_kind(ip: str) -> str:
 # Или при авторизации (onboardUser) в 403 PERMISSION_DENIED:
 #   "reason": "UNSUPPORTED_LOCATION" (account is not currently available in your location)
 _LS_REFUSAL_RE = re.compile(r"user location is not supported|unsupported_location", re.I)
+# Отказ планов 2.40: формулировка из plans.go:332 и дубль из login_telemetry.
+# В отличие от UNSUPPORTED_LOCATION, здесь нет кода страны — только refusal и
+# failure_kind=license_required. Две строки = одно событие, считаем один раз.
+_LS_PLANS_REFUSAL_RE = re.compile(
+    r'refusal\s*=\s*"[^"\n]*not eligible|failure_kind\s*=\s*license_required', re.I)
 _LS_DETECTED_RE = re.compile(r'detected_location\\?":\s*\\?"([A-Z]{2})')
 
 
@@ -3366,12 +3443,24 @@ def _scan_ls_log(text: str):
     verdict 'location-block' = сервер ответил отказом по региону."""
     verdict = detail = last_ts = None
     count = 0
+    plans_seen = False
     m = _LS_DETECTED_RE.search(text)
     if m:
         verdict = "location-block"
         detail = m.group(1)
     for line in text.splitlines():
         low = line.lower()
+        if _LS_PLANS_REFUSAL_RE.search(line):
+            tm = re.search(r'([EWI])(\d{4}) (\d{2}:\d{2}:\d{2})', line)
+            if tm:
+                last_ts = f"{tm.group(2)} {tm.group(3)}"
+            verdict = "location-block"
+            if detail is None:
+                detail = "plans-refusal"
+            if not plans_seen:
+                count += 1
+                plans_seen = True
+            continue
         refused = bool(_LS_REFUSAL_RE.search(line)) or "LOCATION_NOT_ELIGIBLE" in line
         denied = "PERMISSION_DENIED" in line and "403" in line
         if not (refused or denied):
@@ -4793,6 +4882,8 @@ def main(argv=None):
     p_u.add_argument("target", nargs="?", default="all", choices=["app", "manager", "cli", "ide", "all"])
     p_u.add_argument("--if-needed", action="store_true")
     p_u.add_argument("--path", default=None)
+    p_u.add_argument("--no-plans", action="store_false", dest="plans",
+                     help="не накладывать plans-гейт 2.40")
     p_r = sub.add_parser("restore", help="откатить")
     p_r.add_argument("target", nargs="?", default="all", choices=["app", "manager", "cli", "ide", "all"])
     p_r.add_argument("--path", default=None)
@@ -4837,7 +4928,7 @@ def main(argv=None):
         cmd_status(args.path)
         return 0
     if args.cmd == "unlock":
-        return cmd_unlock(args.target, args.if_needed, args.path)
+        return cmd_unlock(args.target, args.if_needed, args.path, args.plans)
     if args.cmd == "restore":
         return cmd_restore(args.target, args.path)
     if args.cmd == "sign":
