@@ -2144,12 +2144,32 @@ def _apply_fixes(data: bytes, off: int, fixes) -> bytes:
     return bytes(ba)
 
 
-def do_unlock(target_path: Path, if_needed: bool = False) -> str:
+def _unlock_plans_after(target_path: Path, base: str) -> str:
+    """Донакладывает plans-гейт 2.40 поверх успешного unlock.
+
+    Сигнатура есть только в 2.40: её отсутствие — нормальный пропуск, не ошибка.
+    Результат сохраняет префикс base, чтобы patch_ok() по-прежнему видел успех.
+    """
+    try:
+        status, _off = _patch_plans_refusal(target_path)
+    except OSError as e:
+        return f"{base};plans-error:{e}"
+    if status == "patched":
+        return f"{base};plans"
+    if status == "already":
+        return f"{base};plans-already"
+    if status == "ambiguous":
+        return f"{base};plans-ambiguous"
+    return base
+
+
+def do_unlock(target_path: Path, if_needed: bool = False, plans: bool = True) -> str:
     st, res, _ = scan_manager(target_path)
     if st == "not-found":
         return "not-found"
     if st == "patched":
-        return _already_patched(target_path)
+        base = _already_patched(target_path)
+        return _unlock_plans_after(target_path, base) if plans else base
     if st.startswith(("ambiguous", "unknown")):
         return f"pattern-not-found:{st}"
     # partial или unpatched — патчим все unpatched-гейты
@@ -2184,7 +2204,8 @@ def do_unlock(target_path: Path, if_needed: bool = False) -> str:
     rename_needed = rename_state(data)[0] in ("unpatched", "partial")
     if not jobs and not rename_needed:
         if if_needed:
-            return _already_patched(target_path)
+            base = _already_patched(target_path)
+            return _unlock_plans_after(target_path, base) if plans else base
         return "pattern-not-found:no-unpatched-gates"
     if _locked_win(target_path):
         return "locked: close Antigravity first (file is busy), then retry"
@@ -2206,7 +2227,8 @@ def do_unlock(target_path: Path, if_needed: bool = False) -> str:
     if st2 != "patched":
         return f"verify-failed:{st2}"
     serr = _mac_finalize(target_path)
-    return "patched" if not serr else f"patched:{serr}"
+    base = "patched" if not serr else f"patched:{serr}"
+    return _unlock_plans_after(target_path, base) if plans else base
 
 
 def do_patch_cli(target_path: Path) -> str:
