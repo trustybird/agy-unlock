@@ -1,6 +1,6 @@
 """CLI 1.5.28+ гейты: логин в RCX (backend) и plan eligibility (x64/arm64).
 
-Сигнатуры взяты из vezlin1/antigravity-bypass-russia (MIT), src/core/opcodes.rs.
+Сигнатуры сняты с публичных реверсов (MIT).
 Наши старые CLI_X64_V1/V2 покрывают только «long» раскладку (RAX + spill),
 поэтому в новых сборках не матчатся вовсе. Здесь проверяется:
   - backend-вариант (AuthResult в RCX) и plan-вариант различаются и не

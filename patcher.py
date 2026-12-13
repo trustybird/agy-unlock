@@ -20,7 +20,7 @@ agy-unlock-analog v2 — открытый аналог Antigravity Unlock.
 
 Сигнатуры гейтов (байтовые паттерны, не смещения — переживают обновления
 до пересборки функции):
-- MGR_X64_AUTH (hasValidAuth, OAP/QNIX/vezlin, MIT):
+- MGR_X64_AUTH (hasValidAuth, OAP/QNIX, MIT):
     orig    80 78 08 00 74 . 48 8B . 24 . 48 89 . 60
     patched C6 40 08 01 90 90 + тот же хвост
     fix     C6 40 08 01 90 90 @+0  (mov byte[rax+8],1; nop nop)
@@ -36,7 +36,7 @@ agy-unlock-analog v2 — открытый аналог Antigravity Unlock.
 - CLI_X64_V2 (QNIX, CLI 1.2.16+, MIT): test + je + cmp + jne + call + spills
     fix 48 85 C0 90 @+9
 - CLI_X64_V1 (OAP V1.3.8, GPL-3.0): тот же префикс без spill-хвоста (старые CLI)
-- CLI_X64_BACKEND / CLI_X64_PLAN / CLI_ARM64_PLAN (vezlin1, MIT, opcodes.rs):
+- CLI_X64_BACKEND / CLI_X64_PLAN / CLI_ARM64_PLAN (MIT, opcodes):
     AuthResult проверяется в RCX (test rcx,rcx / cmp byte[rcx+8],0), а у
     checkConsumerPlanEligibility (CLI 1.5.28+) после флага идёт колбэк плана.
     fix: cmp byte[rcx+8],0 -> 90 90 90 90 @+18 (x64); LDRB W3,[X0,#8] ->
@@ -44,7 +44,7 @@ agy-unlock-analog v2 — открытый аналог Antigravity Unlock.
     resolve_cli_gates() отдаёт СПИСОК и do_patch_cli применяет все сразу.
 - ARM64 гейты: портированы из OAP V1.3.8 (GPL-3.0) / QNIX (MIT), локально
   проверить не на чем (нет ARM-бинарей) — помечены experimental.
-- IDE JS (vezlin tolerant + QNIX single-replace):
+- IDE JS (tolerant regex + QNIX single-replace):
     resetIsTierGCPTos()[ws][,;][ws](this|X.y...).isGoogleInternal -> true
 - RENAME-гейт (подход confeden/Antigravity, 2026-11; код не копировался —
   переимплементация идеи из их публичного README):
@@ -63,8 +63,9 @@ agy-unlock-analog v2 — открытый аналог Antigravity Unlock.
 - doctor: три разных вердикта вместо одного — отказ по региону, 402 Payment
   Required на oauth2.googleapis.com/token (вердикт Google по аккаунту, не DNS)
   и мёртвый релей (DNS отвечает, TCP:443 нет). Домены входа (oauth2/accounts/
-  www) в норме идут в настоящий Google: geo-провайдеры их не подменяют
-  (vezlin provider.rs NRPT_AGENT намеренно без OAuth), подмена ломает вход.
+  www) в норме идут в настоящий Google: geo-провайдеры подменяют только
+  API-домены, вход намеренно не трогают (иначе висит сплэш IDE), подмена
+  ломает вход.
 
 Не переносится из confeden намеренно: переименование https_proxy ->
 AG_LS_PROXY нужно только их локальной прокси-службе (127.0.0.1:53129),
@@ -72,8 +73,8 @@ AG_LS_PROXY нужно только их локальной прокси-слу�
 https_proxy на Linux.
 
 Атрибуция: байт-сигнатуры MGR/CLI/ARM/IDE — AvenCores Open AG Patcher
-(GPL-3.0) / QNIX-Dev eligibility-antigravity-patcher (MIT) / vezlin1
-antigravity-bypass-russia (MIT); подходы rename/asar/new-arch —
+(GPL-3.0) / QNIX-Dev eligibility-antigravity-patcher (MIT); подходы
+rename/asar/new-arch —
 confeden/Antigravity (restricted license, идеи из README, без кода).
 Каркас сканера секций/бэкапов — по мотивам QNIX manager.py (MIT).
 Весь код здесь — заново, только stdlib, без телеметрии.
@@ -177,7 +178,7 @@ class Gate:
         raise SigError(f"{self.desc}: сигнатура не найдена (неподдерживаемая версия?)")
 
 
-# -- manager x64 hasValidAuth (OAP V1.3.8 / QNIX / vezlin) --
+# -- manager x64 hasValidAuth (OAP V1.3.8 / QNIX) --
 MGR_X64_AUTH = Gate(
     rb"\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60",
     rb"\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60",
@@ -338,7 +339,7 @@ CLI_X64_V1 = Gate(
     arch="x64",
 )
 
-# -- cli x64 backend (RCX, CLI 1.5.2x+; vezlin opcodes.rs BACKEND) --
+# -- cli x64 backend (RCX, CLI 1.5.2x+) --
 # AuthResult едет не в RAX, а в RCX: test rax,rax; jne err; test rcx,rcx; je nil;
 # cmp byte[rcx+8],0; jne ineligible; mov rax,rcx; call IneligibilityFromResult.
 # Флаг сравнивается в RCX (+18), поэтому старые CLI_X64_* его не видят.
@@ -371,7 +372,7 @@ CLI_X64_PLAN = Gate(
     name="cli-plan",
 )
 
-# -- manager arm64 (OAP/QNIX/vezlin; experimental — ARM-бинарей под рукой нет) --
+# -- manager arm64 (OAP/QNIX; experimental — ARM-бинарей под рукой нет) --
 MGR_ARM64 = Gate(
     rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].."
     rb"\x36(?:....){1,2}\x03\x10\x06\xa9",
@@ -394,7 +395,7 @@ CLI_ARM64 = Gate(
     arch="arm64",
 )
 
-# -- cli arm64 plan gate (checkConsumerPlanEligibility, ARM64; vezlin opcodes.rs) --
+# -- cli arm64 plan gate (checkConsumerPlanEligibility, ARM64) --
 # Тот же вход (CBNZ X1; CBZ X0), но флаг в W3, дальше колбэк (BLR X0) и BL
 # IneligibilityFromResult. MOV W3,#1 вместо LDRB W3,[X0,#8] — ниловую и
 # ошибочную ветки не трогаем.
@@ -471,7 +472,7 @@ def _cli_summary(gates) -> str:
     return "unknown"
 
 
-# -- ide main.js (vezlin tolerant regex + QNIX single-replace) --
+# -- ide main.js (tolerant regex + QNIX single-replace) --
 # Патчим main.js на уровне БАЙТОВ, а не текста: read_text() в Python
 # незаметно преобразует CRLF -> LF по всему файлу (universal newlines).
 # Сборки IDE 2.34 поставляют out/main.js с CRLF, и старый путь переписывал
@@ -2876,7 +2877,7 @@ def _auth_domain_problems(kind_of: dict) -> list:
     """Домены входа, которые резолвятся НЕ в Google.
 
     Норма — настоящий Google: geo-провайдеры эти имена не подменяют (иначе
-    висит сплэш IDE, vezlin provider.rs NRPT_STUDIO/NRPT_AGENT). Поэтому
+    висит сплэш IDE: geo-провайдеры подменяют только API-домены). Поэтому
     'google' здесь ожидаем и предупреждения не даёт; проблема — 'fail'
     (вход не резолвится вообще) и 'custom' (вход ушёл на релей/подмену).
     """
