@@ -219,6 +219,10 @@ agy-unlock-analog status
 agy-unlock-analog doctor
 ```
 
+Если установок несколько (старая и 2.6.0), `status` перечисляет все копии,
+но `unlock all` патчит только свежую — остальные явно через
+`--path "<файл>"`, патчер подскажет их пути.
+
 ## Готовый exe (без Python)
 
 Последняя сборка: https://github.com/trustybird/agy-unlock/releases/latest —

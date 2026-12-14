@@ -96,7 +96,7 @@ import traceback
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.4.9-analog"
+VERSION = "2.4.10-analog"
 TOOL_NAME = "agy-unlock-analog"
 SIGPACK_FORMAT = 1
 
@@ -1519,7 +1519,7 @@ def _is_junk_name(p: Path) -> bool:
     """Бэкапы и темпы патчей не считаются целями ни под каким именем."""
     n = p.name.lower()
     return (n.endswith((".agybak", ".agybak.prev", ".ag_backup", ".agtmp",
-                        ".asar.bak"))
+                        ".asar.bak", ".preplansbak", ".bak", ".orig"))
             or ".agtmp." in n)
 
 
@@ -1757,6 +1757,34 @@ def find_all_targets():
         # алиас из v1
         "app": mgr[0] if mgr else None,
     }
+
+
+def _target_groups() -> dict[str, list[Path]]:
+    """Все найденные копии по типам, в порядке обнаружения (свежие первыми).
+
+    find_all_targets() отдаёт по одному пути на тип: на машине с двумя
+    установками (старая + 2.6.0) вторая молча пропадала из status, и
+    выглядело, будто патчер её не видит (#2). Здесь копии сохраняются все,
+    дубли (один файл через разные glob-паттерны) схлопываются по реальному
+    пути.
+    """
+    raw = {"manager": find_manager_bins(),
+           "cli": find_cli_bins(),
+           "ide": find_ide_mains()}
+    out: dict[str, list[Path]] = {}
+    for kind, paths in raw.items():
+        seen, uniq = set(), []
+        for p in paths:
+            try:
+                key = os.path.normcase(str(p.resolve()))
+            except OSError:
+                key = os.path.normcase(str(p))
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append(p)
+        out[kind] = uniq
+    return out
 
 
 # ----------------------------------------------------- scan ---
@@ -2649,14 +2677,15 @@ def cmd_status(explicit: str | None = None):
         return
     print(f"{TOOL_NAME} {VERSION}  ({sys.platform})")
     print()
-    t = find_all_targets()
+    groups = _target_groups()
     labels = {"manager": "Antigravity 2.0 (language_server)", "cli": "Antigravity CLI (agy)",
               "ide": "Antigravity IDE (main.js)", "app": None}
     for name in ("manager", "cli", "ide"):
-        p = t.get(name)
-        if p is None:
+        paths = groups.get(name) or []
+        if not paths:
             print(f"— {labels[name]}: не найдено")
             continue
+        p = paths[0]
         if name == "manager":
             st, res, _ = scan_manager(p)
         elif name == "cli":
@@ -2689,6 +2718,11 @@ def cmd_status(explicit: str | None = None):
             if st == "unknown" and raw is not None:
                 print(f"  [!] гейт не найден: {_ide_gate_hint(p, raw)}")
         print(f"  размер: {human_size(size)}  бэкап: {'есть' if bp.exists() else 'нет'}")
+        if len(paths) > 1:
+            print(f"    ещё копий {labels[name]}: {len(paths) - 1} "
+                  f"(unlock all патчит только свежую; остальные — через --path)")
+            for q in paths[1:]:
+                print(f"      {q}")
     print()
     print("Подсказка: клиентский патч недостаточен без DNS с подменой гео.")
 
@@ -2735,6 +2769,16 @@ def cmd_unlock(sel: str, if_needed: bool, explicit: str | None, plans: bool = Tr
         print(f"    -> {res}")
         if not patch_ok(res):
             rc = 1
+    if not explicit and sel in ("all", "app"):
+        groups = _target_groups()
+        extra = [(k, q) for k in ("manager", "cli", "ide")
+                 for q in (groups.get(k) or [])[1:]]
+        if extra:
+            print("\n[!] Найдены другие копии — unlock all их не трогает, "
+                  "патчь явно:")
+            for kind, q in extra:
+                print(f"    {kind}: {q}")
+                print(f"      --path \"{q}\"")
     return rc
 
 
