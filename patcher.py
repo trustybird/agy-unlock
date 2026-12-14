@@ -48,10 +48,13 @@ agy-unlock-analog v2 — открытый аналог Antigravity Unlock.
     resetIsTierGCPTos()[ws][,;][ws](this|X.y...).isGoogleInternal -> true
 - RENAME-гейт (подход confeden/Antigravity, 2026-11; код не копировался —
   переимплементация идеи из их публичного README):
-    ineligible -> inexigible, одна длина, по всему файлу. Меняются и
-    protobuf-дескриптор, и тег структуры Go — клиент больше не получает
-    поле, по которому гейтится. Не зависит от раскладки кода и архитектуры,
-    поэтому служит страховкой, когда байтовые гейты не совпали.
+    ineligible -> inexigible, одна длина, по всему файлу, ВСЕ вхождения
+    (в 2.40 их 30). Кроме имён protobuf-полей это кодовые литералы вроде
+    codeassistclient.ineligibleReasonsMatch, по которым клиент решает,
+    показывать ли ineligible-экран. Не зависит от раскладки кода и
+    архитектуры, поэтому служит страховкой, когда байтовые гейты не совпали.
+    Хирургический вариант (только protobuf-поле) на живом 2.40 arm64
+    отчитывался "patched" и НЕ снимал блокировку — так делать нельзя.
 - ASAR (подход confeden): desktop >= 2.4 кладёт шелл в resources/app.asar.
   Читаем dist/main.js прямо из архива; если это модульный шелл v2.4+
   (./languageServer + ./ipcHandlers, без легаси auth-строк) — auth уже в
@@ -96,7 +99,7 @@ import traceback
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.4.11-analog"
+VERSION = "2.4.12-analog"
 TOOL_NAME = "agy-unlock-analog"
 SIGPACK_FORMAT = 1
 
@@ -632,11 +635,19 @@ def asar_restore(asar: Path) -> str:
 
 # -- rename-гейт (подход confeden/Antigravity) --
 # У слова-замены та же длина, что у исходного: смещения, релокации и размер
-# PE не меняются, откат из .agybak байт-в-байт. Меняются и protobuf-дескриптор,
-# и тег структуры Go — в JSON, который парсит клиент, поле больше не приходит.
-# Независим от раскладки кода и архитектуры (x64/arm64), поэтому страхует
-# байтовые гейты на сборках, где код уехал. Ищется по всему файлу: литералы
-# живут и в кодовых, и в данных секциях.
+# PE не меняются, откат из .agybak байт-в-байт. Независим от раскладки кода
+# и архитектуры (x64/arm64), поэтому страхует байтовые гейты на сборках, где
+# код уехал. Ищется по всему файлу: литералы живут и в кодовых, и в данных
+# секциях.
+#
+# Переименовывается КАЖДОЕ вхождение, а не только имена protobuf-полей.
+# Замерено на живом отчёте с macOS 2.40 arm64: хирургический фильтр (3
+# вхождения из 30) давал «patched», клиент печатал reason=inexigible и всё
+# равно получал серверный отказ. Блокировку сняло только переименование всех
+# 30 вхождений — включая кодовый литерал
+# `codeassistclient.ineligibleReasonsMatch`, по которому клиент решает,
+# показывать ли ineligible-экран. Тот же приём (10 байт -> 10 байт) лежит в
+# основе рабочего Rust-патчера; фильтр «только поле» был ошибкой.
 RENAME_FROM = b"ineligible"
 RENAME_TO = b"inexigible"
 
@@ -647,130 +658,6 @@ LICENSE_RENAME_FROM = b"license_required"
 LICENSE_RENAME_TO = b"licenxe_required"
 LICENSE_JSON_FROM = b"licenseRequired"
 LICENSE_JSON_TO = b"licenxeRequired"
-
-# Структурные контексты: байты, которые в бинаре стоят непосредственно перед
-# именем protobuf-поля. Это точный признак, он не зависит от того, какие
-# строки случайно оказались рядом. В сборке 2.38.0 одно и то же поле даёт
-# три вхождения: name и json_name в дескрипторе + тег структуры Go.
-# Два первых — тег с байтом длины (слово всегда 10 байт), границы строки
-# заданы точно; поэтому после неё может стоять любой байт следующего тега,
-# включая похожий на букву или цифру (0x52 = 'R', 0x32 = '2').
-_RENAME_DESC_KINDS = ("proto-name", "proto-json")
-_RENAME_STRUCT_PREFIXES = (
-    (b"\x0a\x0a", "proto-name"),    # FieldDescriptorProto.name: тег 1, длина 10
-    (b"\x52\x0a", "proto-json"),    # FieldDescriptorProto.json_name: тег 10, длина 10
-    (b"name=", "go-tag"),           # protobuf:"...,name=ineligible,proto3"
-    (b"json=", "go-tag"),           # то же с явно заданным json-именем
-    (b'json:"', "go-json-tag"),     # json:"ineligible,omitempty"
-)
-# У license_required другая длина: 16 name / 15 json_name. Тип
-# LicenseRequiredInfo (с заглавной L) намеренно не трогается.
-_LICENSE_RENAME_PREFIXES = (
-    (b"\x0a\x10", "proto-name"),
-    (b"name=", "go-tag"),
-)
-_LICENSE_JSON_PREFIXES = (
-    (b"\x52\x0f", "proto-json"),
-    (b"json=", "go-tag"),
-)
-
-# Запасной путь (эвристика): анкеры для проверки, что "ineligible" — это
-# protobuf/Go-поле, а не случайная строка. Ищем в окне ±512 байт вокруг
-# вхождения, у которого нет структурного признака.
-# ВАЖНО: не используем подстроки самого слова (eligible, ineligible, Ineligible),
-# иначе вхождение найдёт само себя.
-# Также исключаем обычные английские слова (service, field, message, type, etc.)
-# которые встречаются в любом тексте. Оставляем только явно технические термины.
-_RENAME_CONTEXT_ANCHORS = (
-    b"protobuf",      # в Go struct tags: protobuf:"...name=ineligible..."
-    b"google",        # google.api, google.rpc — типичные protobuf-пакеты
-    b"descriptor",    # protobuf descriptor
-    b"uint32",        # тип поля
-    b"int32",         # тип поля
-    b"bytes",         # тип поля
-    b"enum",          # enum type
-    b"optional",      # optional field
-    b"repeated",      # repeated field
-    b"required",      # required field (proto2)
-    b"oneof",         # oneof field
-    b"map<",          # map field
-    b"varint",        # wire type
-    b"fixed32",       # wire type
-    b"fixed64",       # wire type
-    b"zigzag",        # zigzag encoding
-    b"protoc",        # protoc compiler
-    b"grpc",          # gRPC
-    b"rpc",           # rpc method
-    b"stream",        # streaming
-    b"wiretype",      # wire type
-    b"packed",        # packed field
-    b"deprecated",    # deprecated field
-)
-
-
-def _is_disallowed_rename_adjacent(b: int) -> bool:
-    """True, если байт может быть частью идентификатора (не разделитель)."""
-    # допускаем: буквы, цифры, подчёркивание — это продолжение идентификатора
-    return (0x30 <= b <= 0x39) or (0x41 <= b <= 0x5A) or (0x61 <= b <= 0x7A) or b == 0x5F
-
-
-def _rename_struct_kind(data: bytes, pos: int, prefixes=_RENAME_STRUCT_PREFIXES) -> str:
-    """Структурный контекст вхождения ('proto-name', 'go-tag', ...) или ''."""
-    for prefix, kind in prefixes:
-        start = pos - len(prefix)
-        if start >= 0 and data[start:pos] == prefix:
-            return kind
-    return ""
-
-
-def _filter_rename_offsets(data: bytes, raw_offsets: list[int],
-                           pattern: bytes = RENAME_FROM,
-                           prefixes=_RENAME_STRUCT_PREFIXES) -> list[int]:
-    """Оставляет только вхождения, где `ineligible` — имя protobuf-поля.
-
-    Слово должно быть целым. Дальше два независимых пути, достаточно любого:
-    - структурный: перед словом стоит тег дескриптора или тег структуры Go
-      (см. _RENAME_STRUCT_PREFIXES);
-    - эвристика: в окне ±512 байт есть технический анкер.
-
-    Одна эвристика ненадёжна: в Go-бинаре строки лежат вперемешку, и в 2.38.0
-    оба вхождения дескриптора проходили только из-за случайно соседившегося
-    `verification_required`. Исчезнет такой сосед в новой сборке — и гейт
-    молча перестанет применяться."""
-    if not raw_offsets:
-        return []
-    pattern_len = len(pattern)
-    file_len = len(data)
-    win_size = 512
-    accepted = []
-    seen = set()
-    for pos in raw_offsets:
-        if pos < 0 or pos + pattern_len > file_len:
-            continue
-        next_is_ident = (pos + pattern_len < file_len
-                         and _is_disallowed_rename_adjacent(data[pos + pattern_len]))
-        kind = _rename_struct_kind(data, pos, prefixes)
-        if kind in _RENAME_DESC_KINDS:
-            # границы строки заданы байтом длины, за ней — уже следующий тег
-            ok = True
-        elif kind:
-            # в теге Go значение кончается запятой или кавычкой:
-            # name=ineligible_tiers — другое поле, его не трогаем
-            ok = not next_is_ident
-        else:
-            # вхождение должно быть целым словом
-            prev_is_ident = pos > 0 and _is_disallowed_rename_adjacent(data[pos - 1])
-            ok = False
-            if not prev_is_ident and not next_is_ident:
-                # Окно контекста ±512 байт: ищем хоть один технический анкер
-                win_start = max(0, pos - win_size)
-                win_end = min(file_len, pos + pattern_len + win_size)
-                window = data[win_start:win_end]
-                ok = any(anchor in window for anchor in _RENAME_CONTEXT_ANCHORS)
-        if ok and pos not in seen:
-            seen.add(pos)
-            accepted.append(pos)
-    return accepted
 
 
 def _scan_rename_offsets(data: bytes, pattern: bytes = RENAME_FROM) -> list[int]:
@@ -787,18 +674,15 @@ def _scan_rename_offsets(data: bytes, pattern: bytes = RENAME_FROM) -> list[int]
 
 
 def rename_state(data: bytes, pattern: bytes = RENAME_FROM,
-                 to: bytes = RENAME_TO,
-                 prefixes=_RENAME_STRUCT_PREFIXES) -> tuple[str, int]:
+                 to: bytes = RENAME_TO) -> tuple[str, int]:
     """('patched'|'unpatched'|'partial'|'unknown', сколько вхождений).
 
     unknown = ни того, ни другого слова: сборка, где поле переехало или
     названо иначе. Для байтовых гейтов это не приговор — считаем N/A.
 
-    Учитываем только контекстно-подтверждённые вхождения."""
-    raw_from = _scan_rename_offsets(data, pattern)
+    Считаем все вхождения литерала: гейт переименовывает их все."""
+    n_from = len(_scan_rename_offsets(data, pattern))
     n_to = data.count(to)
-    filtered_from = _filter_rename_offsets(data, raw_from, pattern, prefixes)
-    n_from = len(filtered_from)
     if n_from and n_to:
         return ("partial", n_from + n_to)
     if n_to:
@@ -809,24 +693,22 @@ def rename_state(data: bytes, pattern: bytes = RENAME_FROM,
 
 
 def _apply_rename(data: bytes, pattern: bytes = RENAME_FROM,
-                  to: bytes = RENAME_TO,
-                  prefixes=_RENAME_STRUCT_PREFIXES) -> tuple[bytes, int]:
-    # Заменяем только контекстно-подтверждённые вхождения
-    raw_offsets = _scan_rename_offsets(data, pattern)
-    filtered = _filter_rename_offsets(data, raw_offsets, pattern, prefixes)
-    if not filtered:
+                  to: bytes = RENAME_TO) -> tuple[bytes, int]:
+    """Переименовывает каждое вхождение литерала (10 байт -> 10 байт).
+
+    Смещения и размер файла не меняются, откат из бэкапа байт-в-байт."""
+    offsets = _scan_rename_offsets(data, pattern)
+    if not offsets:
         return data, 0
     ba = bytearray(data)
-    for off in filtered:
+    for off in offsets:
         ba[off:off + len(pattern)] = to
-    return bytes(ba), len(filtered)
+    return bytes(ba), len(offsets)
 
 
 def license_rename_state(data: bytes) -> tuple[str, int]:
-    s1, n1 = rename_state(data, LICENSE_RENAME_FROM, LICENSE_RENAME_TO,
-                          _LICENSE_RENAME_PREFIXES)
-    s2, n2 = rename_state(data, LICENSE_JSON_FROM, LICENSE_JSON_TO,
-                          _LICENSE_JSON_PREFIXES)
+    s1, n1 = rename_state(data, LICENSE_RENAME_FROM, LICENSE_RENAME_TO)
+    s2, n2 = rename_state(data, LICENSE_JSON_FROM, LICENSE_JSON_TO)
     if s1 == "unknown" and s2 == "unknown":
         return ("unknown", 0)
     if s1 == "patched" and s2 == "patched":
@@ -837,10 +719,8 @@ def license_rename_state(data: bytes) -> tuple[str, int]:
 
 
 def _apply_license_rename(data: bytes) -> tuple[bytes, int]:
-    new, n1 = _apply_rename(data, LICENSE_RENAME_FROM, LICENSE_RENAME_TO,
-                            _LICENSE_RENAME_PREFIXES)
-    new, n2 = _apply_rename(new, LICENSE_JSON_FROM, LICENSE_JSON_TO,
-                            _LICENSE_JSON_PREFIXES)
+    new, n1 = _apply_rename(data, LICENSE_RENAME_FROM, LICENSE_RENAME_TO)
+    new, n2 = _apply_rename(new, LICENSE_JSON_FROM, LICENSE_JSON_TO)
     return new, n1 + n2
 
 
