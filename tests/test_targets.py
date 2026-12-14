@@ -11,6 +11,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 import pathlib
 import sys
 import tempfile
@@ -51,6 +52,20 @@ class TargetGroupsTests(unittest.TestCase):
              mock.patch.object(p, "find_ide_mains", return_value=[]):
             groups = p._target_groups()
         self.assertEqual(groups["manager"], [self.a])
+
+    def test_same_inode_via_other_spelling_listed_once(self):
+        # macOS: Contents/Resources и Contents/resources — один файл.
+        link = self.dir / "spelling" / "language_server"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(self.a, link)
+        except OSError:
+            self.skipTest("файловая система не умеет hardlink")
+        with mock.patch.object(p, "find_manager_bins", return_value=[self.a, link]), \
+             mock.patch.object(p, "find_cli_bins", return_value=[]), \
+             mock.patch.object(p, "find_ide_mains", return_value=[]):
+            groups = p._target_groups()
+        self.assertEqual(len(groups["manager"]), 1)
 
     def test_status_prints_extra_copies(self):
         buf = io.StringIO()

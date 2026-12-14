@@ -159,6 +159,17 @@ agy-unlock-analog doctor
      `get_auth_status` / `onboardUser`: в логе нет ни слова `ineligible`,
      ни кода страны — только `reason` в JSON и дубль в строке `API Error`.
      Doctor считает такую пару один раз и берёт дату со строки с штампом.
+     Отдельно ловится отказ планов 2.40 (`plans.go: not eligible … not
+     currently available in your location`) — в том числе в уже
+     пропатченном виде (`error_kind=licenxe_required`).
+     Ищутся все известные места логов, а не один жёсткий путь:
+     `%APPDATA%` / `~/Library/Application Support` / `~/.config` →
+     `Antigravity/logs/language_server.log` и `<сессия>/ls-main.log`,
+     на macOS ещё `~/Library/Logs/Antigravity/*.log`, плюс
+     `~/.gemini/{antigravity,antigravity-cli}/log/{cli-*,language_server*}.log`.
+     Если единственный найденный лог старый (больше 30 минут без записей),
+     doctor пишет «лог старый» и просит воспроизвести проблему — иначе
+     «проблем не видно» врёт: отказ лежит в другом файле.
 3. **DNS / Сеть** — Google блокирует запросы к `cloudcode-pa.googleapis.com`
    по российскому IP. Для работы на macOS требуется активный VPN на всю систему,
    geo-DNS или прокси для language_server (`https_proxy`).

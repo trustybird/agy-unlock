@@ -96,7 +96,7 @@ import traceback
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.4.10-analog"
+VERSION = "2.4.11-analog"
 TOOL_NAME = "agy-unlock-analog"
 SIGPACK_FORMAT = 1
 
@@ -1775,10 +1775,14 @@ def _target_groups() -> dict[str, list[Path]]:
     for kind, paths in raw.items():
         seen, uniq = set(), []
         for p in paths:
+            # На macOS ФС регистронезависимая: один и тот же файл приходит
+            # как Contents/Resources и Contents/resources, а resolve() регистр
+            # не канонизирует. Поэтому личность — inode, а не строка пути.
             try:
-                key = os.path.normcase(str(p.resolve()))
+                st = p.stat()
+                key = (st.st_dev, st.st_ino)
             except OSError:
-                key = os.path.normcase(str(p))
+                key = ("path", os.path.normcase(str(p)))
             if key in seen:
                 continue
             seen.add(key)
@@ -2859,13 +2863,17 @@ _GOOGLE_V4_NETS = tuple(ipaddress.ip_network(n) for n in (
 
 
 def _ls_log_paths() -> list[Path]:
-    """Все возможные логи language_server/CLI, а не один выдуманный путь.
+    """Все возможные логи language_server/CLI, самые свежие первыми.
 
     Раскладка продуктов разная (замерено на живых логах):
       - Desktop: <profile>/Antigravity/logs/language_server.log
-      - IDE (форк VS Code): <profile>/Antigravity/logs/<сессия>/ls-main.log —
-        по папке на каждый запуск, берём последнюю
+      - IDE (форк VS Code): <profile>/Antigravity/logs/<сессия>/ls-main.log
       - CLI: ~/.gemini/{antigravity-cli,antigravity}/log/cli-<stamp>.log
+      - macOS: ~/Library/Logs/Antigravity/language_server.log — профиль
+        Application Support тут не при чём (живой отчёт с macOS: находился
+        только старый cli-лог, а отказ лежал в Library/Logs)
+      - 2.40 пишет language_server.log и в ~/.gemini/antigravity/log рядом
+        с клиентским.
     На macOS профиль лежит в ~/Library/Application Support, на Windows в
     %APPDATA%, на Linux в ~/.config. Раньше был один жёсткий путь
     .../Antigravity/logs/language_server.log, поэтому на IDE и CLI лог не
@@ -2893,17 +2901,59 @@ def _ls_log_paths() -> list[Path]:
                 newest = None
             if newest is not None:
                 out.append(newest / "ls-main.log")
-    # CLI: ~/.gemini/<продукт>/log/cli-<stamp>.log
+    if sys.platform == "darwin":
+        mac_logs = Path.home() / "Library" / "Logs" / "Antigravity"
+        try:
+            out += sorted(mac_logs.glob("*.log"),
+                          key=lambda q: q.stat().st_mtime, reverse=True)
+        except OSError:
+            pass
+    # CLI: ~/.gemini/<продукт>/log/cli-<stamp>.log и language_server.log
     gem = Path.home() / ".gemini"
     for sub in ("antigravity-cli", "antigravity"):
+        for pat in ("cli-*.log", "language_server*.log"):
+            try:
+                cands = sorted((gem / sub / "log").glob(pat),
+                               key=lambda q: q.stat().st_mtime, reverse=True)
+            except OSError:
+                cands = []
+            if cands:
+                out.append(cands[0])
+    seen, uniq = set(), []
+    for f in out:
         try:
-            cands = sorted((gem / sub / "log").glob("cli-*.log"),
-                           key=lambda p: p.stat().st_mtime, reverse=True)
+            if not f.is_file():
+                continue
+            st = f.stat()
+            key = (st.st_dev, st.st_ino)
         except OSError:
-            cands = []
-        if cands:
-            out.append(cands[0])
-    return [p for p in out if p.is_file()]
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(f)
+    uniq.sort(key=lambda q: q.stat().st_mtime, reverse=True)
+    return uniq
+
+
+def _stale_log_note(paths) -> str | None:
+    """Лог есть, но писался давно: вывод «проблем не видно» тогда врёт.
+
+    Живой случай: doctor просканировал cli-лог от 4 декабря, свежих записей
+    нет, а отказ по локации лежал в другом файле и остался незамеченным.
+    """
+    if not paths:
+        return None
+    try:
+        newest = max(q.stat().st_mtime for q in paths)
+    except OSError:
+        return None
+    age = time.time() - newest
+    if age < 1800:
+        return None
+    mins = int(age // 60)
+    return (f"лог старый: последняя запись {mins} мин назад — запусти "
+            f"Antigravity, воспроизведи проблему и повтори doctor")
 
 
 def _ip_kind(ip: str) -> str:
@@ -3127,6 +3177,9 @@ def cmd_doctor() -> int:
         print(f"  ошибок региона/доступа в хвостах логов нет ({len(logs)} шт.)")
         for lp in logs:
             print(f"      лог: {lp}")
+        note = _stale_log_note(logs)
+        if note:
+            print(f"  [!] {note}")
 
     print("\n[3/3] DNS-покрытие geo-провайдера")
     old_timeout = socket.getdefaulttimeout()
@@ -3213,6 +3266,9 @@ def cmd_doctor() -> int:
     elif rc:
         print(f"  Сеть в порядке, но клиент не пропатчен — сначала: "
               f"{TOOL_NAME} unlock all")
+    elif _stale_log_note(logs):
+        print(f"  Проблем не видно, но {_stale_log_note(logs)}.")
+        rc = 1
     else:
         print("  Проблем не видно: клиент пропатчен, в логе ошибок региона нет, "
               "DNS настроен.")
