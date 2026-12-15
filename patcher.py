@@ -99,7 +99,7 @@ import traceback
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.4.12-analog"
+VERSION = "2.4.13-analog"
 TOOL_NAME = "agy-unlock-analog"
 SIGPACK_FORMAT = 1
 
@@ -262,7 +262,7 @@ def _elig_candidates(data: bytes, ranges, layout):
     for rs, re_ in _as_ranges(ranges):
         pos = data.find(needle, rs, re_)
         while pos != -1:
-            if pos + len(orig) <= len(data):
+            if pos + len(orig) <= re_:
                 ok = True
                 for j, pb in enumerate(orig):
                     if j in wild or pb is None:
@@ -303,6 +303,15 @@ def elig_layout(name: str):
         if layout["name"] == name:
             return layout
     return ELIG_LAYOUTS[0]
+
+
+def _elig_layout_at(data: bytes, off: int):
+    """Раскладка elig по префиксу в точке кандидата (None — не начало гейта)."""
+    if data[off:off + 2] == b"\x7f\x09":
+        return elig_layout("v2")
+    if data[off:off + 6] == b"\x7f\x0d\x0f\x1f\x40\x00":
+        return elig_layout("v1")
+    return None
 
 
 class EligGate:
@@ -441,6 +450,10 @@ def resolve_cli_gates(data: bytes, ranges, arch):
     for g in cands:
         try:
             st, off = g.state(data, ranges)
+        except SigAmbiguous as e:
+            # Не падаем трейсбеком в status/doctor: неоднозначность — состояние.
+            out.append((g.name, f"ambiguous:{e}", None, g))
+            continue
         except SigError:
             continue
         if any(off == o for _n, _s, o, _g in out):
@@ -462,9 +475,11 @@ def _apply_cli_gates(data: bytes, gates) -> bytes:
 
 
 def _cli_summary(gates) -> str:
-    """patched|unpatched|partial-...|unknown по списку гейтов CLI."""
+    """patched|unpatched|partial-...|ambiguous|unknown по списку гейтов CLI."""
     if not gates:
         return "unknown"
+    if any(str(g[1]).startswith("ambiguous") for g in gates):
+        return "ambiguous-" + "+".join(f"{g[0]}={g[1]}" for g in gates)
     states = {g[1] for g in gates}
     if states == {"patched"}:
         return "patched"
@@ -709,11 +724,15 @@ def _apply_rename(data: bytes, pattern: bytes = RENAME_FROM,
 def license_rename_state(data: bytes) -> tuple[str, int]:
     s1, n1 = rename_state(data, LICENSE_RENAME_FROM, LICENSE_RENAME_TO)
     s2, n2 = rename_state(data, LICENSE_JSON_FROM, LICENSE_JSON_TO)
-    if s1 == "unknown" and s2 == "unknown":
+    # unknown по одному написанию — нейтрален: сборка может нести только
+    # license_required или только licenseRequired. Раньше patched+unknown
+    # уходил в вечный partial и unlock после патча падал в verify-failed.
+    known = [s for s in (s1, s2) if s != "unknown"]
+    if not known:
         return ("unknown", 0)
-    if s1 == "patched" and s2 == "patched":
+    if all(s == "patched" for s in known):
         return ("patched", n1 + n2)
-    if s1 == "unpatched" and s2 == "unpatched":
+    if all(s == "unpatched" for s in known):
         return ("unpatched", n1 + n2)
     return ("partial", n1 + n2)
 
@@ -792,6 +811,31 @@ def _pack_template_for_gate(name: str):
     return None, ()
 
 
+def _validate_sigpack_gates(gates) -> dict:
+    """Схема пака: {name: {template: hex, volatile: [int]}}. Бросает ValueError
+    на любом отклонении — битый/враждебный пак не должен попадать в сканеры."""
+    if not isinstance(gates, dict):
+        raise ValueError("gates must be an object")
+    for name, e in gates.items():
+        if not isinstance(name, str) or not isinstance(e, dict):
+            raise ValueError(f"gate {name!r}: malformed entry")
+        tmpl_s = e.get("template")
+        if not isinstance(tmpl_s, str) or not tmpl_s.strip():
+            raise ValueError(f"gate {name}: missing template")
+        try:
+            tmpl, _wild = _hex_parse(tmpl_s)
+        except ValueError:
+            raise ValueError(f"gate {name}: bad template hex")
+        if len(tmpl) < 8:
+            raise ValueError(f"gate {name}: template too short ({len(tmpl)} bytes)")
+        vol = e.get("volatile", [])
+        if not isinstance(vol, (list, tuple)) or any(
+                not isinstance(v, int) or isinstance(v, bool) or v < 0 or v >= len(tmpl)
+                for v in vol):
+            raise ValueError(f"gate {name}: bad volatile offsets")
+    return gates
+
+
 def _load_local_templates() -> dict:
     try:
         import json
@@ -799,8 +843,8 @@ def _load_local_templates() -> dict:
         if p.exists():
             d = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(d, dict) and d.get("format") == SIGPACK_FORMAT:
-                return d.get("gates", {})
-    except (OSError, ValueError):
+                return _validate_sigpack_gates(d.get("gates", {}))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass
     return {}
 
@@ -1057,12 +1101,15 @@ def cmd_sigs(op: str, url: str | None, infile: str | None, outfile: str | None):
         if not infile:
             print("[!] нужен --file pack.json")
             return 2
-        d = json.loads(Path(infile).read_text(encoding="utf-8"))
-        if d.get("format") != SIGPACK_FORMAT or "gates" not in d:
-            print("[!] плохой формат пака")
+        try:
+            d = json.loads(Path(infile).read_text(encoding="utf-8"))
+            if not isinstance(d, dict) or d.get("format") != SIGPACK_FORMAT or "gates" not in d:
+                print("[!] плохой формат пака")
+                return 2
+            _validate_sigpack_gates(d["gates"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            print(f"[!] плохой пак: {e}")
             return 2
-        for gname, e in d["gates"].items():
-            _hex_parse(e["template"])
         _save_local_templates(d["gates"])
         print(f"[+] активировано гейтов: {len(d['gates'])} -> {_local_pack_path()}")
         return 0
@@ -1070,10 +1117,15 @@ def cmd_sigs(op: str, url: str | None, infile: str | None, outfile: str | None):
         if not url:
             print("[!] нужен --url https://.../signatures.json")
             return 2
-        with urllib.request.urlopen(url, timeout=30) as r:
-            d = json.loads(r.read().decode("utf-8"))
-        if d.get("format") != SIGPACK_FORMAT or "gates" not in d:
-            print("[!] плохой формат пака")
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            if not isinstance(d, dict) or d.get("format") != SIGPACK_FORMAT or "gates" not in d:
+                print("[!] плохой формат пака")
+                return 2
+            _validate_sigpack_gates(d["gates"])
+        except Exception as e:
+            print(f"[!] плохой пак: {e}")
             return 2
         _save_local_templates(d["gates"])
         print(f"[+] обновлено гейтов: {len(d['gates'])}")
@@ -1105,13 +1157,33 @@ def _effective_template(gname: str):
 
 def _resolve_by_template(data: bytes, ranges, gname: str, enum_fn):
     """Template-fallback: лучший relaxed-кандидат по скелету >= THRESH с отрывом."""
+    if gname == "mgr_x64_elig":
+        # Свой шаблон под раскладку кандидата (как в cmd_learn): единый
+        # v1-шаблон на сжатой v2 (2.29+) даёт мусорный скор и мёртвый fallback.
+        ranked = []
+        for s in (elig_gate_start(data, c) for c in enum_fn(data, ranges)):
+            if s is None:
+                continue
+            lay = _elig_layout_at(data, s)
+            if lay is None:
+                continue
+            tmpl = bytes(b if b is not None else 0 for b in lay["orig"])
+            if not _in_ranges(s, len(tmpl), ranges):
+                continue
+            vol = {i for i, b in enumerate(lay["orig"]) if b is None}
+            vol |= set(range(lay["off1"], lay["off1"] + ELIG_LEN1)) | {lay["off2"], lay["off2"] + 1}
+            ranked.append((_score_window(data[s:s + len(tmpl)], tmpl, vol), s))
+        ranked.sort(reverse=True)
+        if not ranked:
+            return None
+        best, second = ranked[0][0], (ranked[1][0] if len(ranked) > 1 else 0.0)
+        if best >= TMPL_THRESH and (len(ranked) == 1 or best - second >= TMPL_MARGIN):
+            return ranked[0][1], "template-layout"
+        return None
     tmpl, vol, src = _effective_template(gname)
     if not tmpl:
         return None
     cands = enum_fn(data, ranges)
-    if gname == "mgr_x64_elig":
-        cands = [s for s in (elig_gate_start(data, c) for c in cands)
-                 if s is not None and _in_ranges(s, len(tmpl), ranges)]
     ranked = learn_rank(data, cands, tmpl, vol)
     if not ranked:
         return None
@@ -1135,17 +1207,26 @@ def _skeleton_ok(data: bytes, off: int, tmpl: bytes, vol, cover) -> bool:
 
 def _state_at_template(data: bytes, off: int, gname: str) -> str:
     """Состояние гейта в позиции template-кандидата: сначала фиксы, потом скелет."""
+    cover = GATE_COVER.get(gname, frozenset())
     if gname == "mgr_x64_auth":
         if data[off:off + 6] == AUTH_FIX:
             return "patched"
     elif gname == "mgr_x64_elig":
-        layout = elig_layout("v2" if data[off:off + 2] == b"\x7f\x09" else "v1")
-        off1, off2 = layout["off1"], layout["off2"]
-        if data[off + off1:off + off1 + ELIG_LEN1] == ELIG_FIX1 \
-                and data[off + off2] == ELIG_FIX2:
-            return "patched"
+        layout = _elig_layout_at(data, off)
+        if layout is not None:
+            off1, off2 = layout["off1"], layout["off2"]
+            if data[off + off1:off + off1 + ELIG_LEN1] == ELIG_FIX1 \
+                    and data[off + off2:off + off2 + 1] == bytes([ELIG_FIX2]):
+                return "patched"
+            # Покрытие фиксов — по своей раскладке, а не v1-константа GATE_COVER.
+            cover = frozenset(range(off1, off1 + ELIG_LEN1)) | {off2}
     tmpl, vol, _ = _effective_template(gname)
-    if _skeleton_ok(data, off, tmpl, vol, GATE_COVER[gname]):
+    if gname == "mgr_x64_elig":
+        lay = _elig_layout_at(data, off)
+        if lay is not None:
+            tmpl = bytes(b if b is not None else 0 for b in lay["orig"])
+            vol = tuple(i for i, b in enumerate(lay["orig"]) if b is None)
+    if _skeleton_ok(data, off, tmpl, vol, cover):
         return "unpatched"
     return "unknown"
 
@@ -1218,11 +1299,19 @@ def _store_learned(gname: str, data: bytes, off: int) -> Path:
     return _save_local_templates(stored)
 
 
-def _fixes_for(gname: str, via: str | None = None):
+def _fixes_for(gname: str, via: str | None = None, data: bytes | None = None,
+               off: int | None = None):
     if gname == "mgr_x64_auth":
         return MGR_X64_AUTH.fixes
     if gname == "mgr_x64_elig":
-        layout = elig_layout((via or "v1").rsplit("-", 1)[-1])
+        # Раскладку определяет байт в точке кандидата, а не суффикс via:
+        # для via="template-local" rsplit давал "local" -> v1-офсеты (9/41)
+        # на v2-бинаре, т.е. запись в чужой код.
+        layout = None
+        if data is not None and off is not None:
+            layout = _elig_layout_at(data, off)
+        if layout is None:
+            layout = elig_layout((via or "v1").rsplit("-", 1)[-1])
         return [(layout["off1"], ELIG_FIX1), (layout["off2"], bytes([ELIG_FIX2]))]
     raise KeyError(gname)
 
@@ -1702,10 +1791,13 @@ def scan_manager(path: Path):
         return ("patched", results, {})
     if states == {"unpatched"}:
         return ("unpatched", results, {})
-    if "patched" in states or "unpatched" in states:
-        return ("partial-" + "+".join(f"{k}={v[0]}" for k, v in sorted(results.items())),
+    if any(str(s).startswith("ambiguous") for s in states):
+        return ("ambiguous-" + "+".join(f"{k}={v[0]}" for k, v in sorted(results.items())),
                 results, {})
-    return ("unknown", {}, {})
+    # Остались только partial/unknown по гейтам: НЕ выбрасываем результаты
+    # в unknown — partial-rename без байтовых гейтов unlock вправе допатчить.
+    return ("partial-" + "+".join(f"{k}={v[0]}" for k, v in sorted(results.items())),
+            results, {})
 
 
 def scan_cli(path: Path):
@@ -1719,7 +1811,7 @@ def scan_cli(path: Path):
         return ("unknown", {}, {})
     try:
         gates = resolve_cli_gates(data, ranges, arch)
-    except SigError:
+    except (SigError, SigAmbiguous):
         gates = []
     results = {}
     for name, st, off, _g in gates:
@@ -1734,10 +1826,13 @@ def scan_cli(path: Path):
         return ("patched", results, {})
     if states == {"unpatched"}:
         return ("unpatched", results, {})
-    if "patched" in states or "unpatched" in states:
-        return ("partial-" + "+".join(f"{k}={v[0]}" for k, v in sorted(results.items())),
+    if any(str(s).startswith("ambiguous") for s in states):
+        return ("ambiguous-" + "+".join(f"{k}={v[0]}" for k, v in sorted(results.items())),
                 results, {})
-    return ("unknown", {}, {})
+    # Остались только partial/unknown по гейтам: НЕ выбрасываем результаты
+    # в unknown — partial-rename без байтовых гейтов unlock вправе допатчить.
+    return ("partial-" + "+".join(f"{k}={v[0]}" for k, v in sorted(results.items())),
+            results, {})
 
 
 def _ide_bytes_for_ex(path: Path) -> tuple[bytes | None, str | None]:
@@ -1952,8 +2047,40 @@ def backup_path_for(target: Path) -> Path:
     return target.with_name(target.name + ".agybak")
 
 
+def _looks_patched(target: Path) -> bool:
+    """True, если цель уже (частично) пропатчена: pristine-бэкап из неё не сделать."""
+    try:
+        if target.suffix.lower() in (".js", ".asar"):
+            st = scan_ide(target)[0]
+        else:
+            st = scan_manager(target)[0]
+            if st in ("unknown", "not-found"):
+                st = scan_cli(target)[0]
+    except Exception:
+        return False
+    return st == "patched" or st.startswith("partial")
+
+
+def _copy_atomic(src: Path, dst: Path) -> None:
+    """Копия через temp+replace: оборванная запись не оставит битый dst."""
+    tmp = dst.with_name(dst.name + f".{os.getpid()}.agtmp")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _ensure_backup(target: Path) -> str | None:
-    """Создаёт/обновляет .agybak. Возвращает None или текст ошибки."""
+    """Создаёт/обновляет .agybak. Возвращает None или текст ошибки.
+
+    Ротация — только когда цель выглядит pristine (апдейтер поставил новый
+    бинарь): если цель уже патчена нами/старой версией, существующий .agybak
+    не трогаем, иначе pristine туда затёрся бы пропатченными байтами и
+    restore врал бы «restored»."""
     bp = backup_path_for(target)
     try:
         if bp.exists():
@@ -1961,26 +2088,25 @@ def _ensure_backup(target: Path) -> str | None:
             b = sha8(target)
             if a == b:
                 return None
+            if _looks_patched(target):
+                return None
             prev = target.with_name(target.name + ".agybak.prev")
             try:
                 if prev.exists():
                     prev.unlink()
-            except OSError:
-                pass
-            try:
                 bp.rename(prev)
-            except OSError:
-                pass
-            shutil.copy2(target, bp)
+            except OSError as e:
+                return f"backup-error: {e}"
+            _copy_atomic(target, bp)
             return None
-        shutil.copy2(target, bp)
+        _copy_atomic(target, bp)
         return None
     except OSError as e:
         import errno as _errno
         if sys.platform == "darwin" and getattr(e, "errno", None) in (_errno.EPERM, _errno.EACCES):
             if _mac_ensure_writable(target):
                 try:
-                    shutil.copy2(target, bp)
+                    _copy_atomic(target, bp)
                     return None
                 except OSError as e2:
                     print(f"    [macos] {_mac_sudo_hint(target)}")
@@ -2208,16 +2334,38 @@ def _already_patched(path: Path) -> str:
 
 
 def patch_ok(res: str) -> bool:
-    """Успех патча/проверки, но не «пропатчено, а подпись сломана»."""
+    """Успех патча/проверки, но не «пропатчено, а подпись сломана» и не
+    «основное ок, а plans записать не удалось»."""
     return (res.startswith(("patched", "already-patched", "new-arch"))
-            and "sign-error" not in res)
+            and "sign-error" not in res
+            and "plans-error" not in res)
 
 
 def _apply_fixes(data: bytes, off: int, fixes) -> bytes:
     ba = bytearray(data)
     for delta, blob in fixes:
+        # Срез за EOF в bytearray молча удлиняет файл — запрещаем явно.
+        if off < 0 or delta < 0 or off + delta + len(blob) > len(ba):
+            raise ValueError(f"fix out of bounds: off={off} delta={delta} len={len(blob)}")
         ba[off + delta: off + delta + len(blob)] = blob
     return bytes(ba)
+
+
+def _rollback_from_backup(target: Path) -> bool:
+    """Откат только что записанного патча из .agybak при verify-failed."""
+    bp = backup_path_for(target)
+    if not bp.exists():
+        return False
+    try:
+        werr = _mac_write(target, bp.read_bytes())
+    except OSError:
+        return False
+    return werr is None
+
+
+def _verify_failed(target: Path, st2: str) -> str:
+    suffix = ";rolled-back" if _rollback_from_backup(target) else ";rollback-failed"
+    return f"verify-failed:{st2}{suffix}" if st2 else f"verify-failed{suffix}"
 
 
 def _unlock_plans_after(target_path: Path, base: str) -> str:
@@ -2236,7 +2384,21 @@ def _unlock_plans_after(target_path: Path, base: str) -> str:
         return f"{base};plans-already"
     if status == "ambiguous":
         return f"{base};plans-ambiguous"
+    if status in ("locked", "verify-failed"):
+        return f"{base};plans-error:{status}"
     return base
+
+
+def _plans_then_finalize(target_path: Path, base: str) -> str:
+    """plans поверх уже пропатченного: если байты plans изменились,
+    переподписываем после записи (на macOS подпись обязана покрывать
+    итоговые байты, а не промежуточные)."""
+    res = _unlock_plans_after(target_path, base)
+    if res == f"{base};plans":
+        serr = _mac_finalize(target_path)
+        if serr:
+            res = f"{res}:{serr}"
+    return res
 
 
 def do_unlock(target_path: Path, if_needed: bool = False, plans: bool = True) -> str:
@@ -2245,7 +2407,7 @@ def do_unlock(target_path: Path, if_needed: bool = False, plans: bool = True) ->
         return "not-found"
     if st == "patched":
         base = _already_patched(target_path)
-        return _unlock_plans_after(target_path, base) if plans else base
+        return _plans_then_finalize(target_path, base) if plans else base
     if st.startswith(("ambiguous", "unknown")):
         return f"pattern-not-found:{st}"
     # partial или unpatched — патчим все unpatched-гейты
@@ -2276,14 +2438,18 @@ def do_unlock(target_path: Path, if_needed: bool = False, plans: bool = True) ->
     if "elig" in resolved and resolved["elig"][0] == "unpatched":
         off = resolved["elig"][1]
         jobs += [(off, [(d, b)], f"eligibility ({resolved['elig'][2]})")
-                 for d, b in _fixes_for("mgr_x64_elig", resolved["elig"][2])]
+                 for d, b in _fixes_for("mgr_x64_elig", resolved["elig"][2], data, off)]
     rename_needed = rename_state(data)[0] in ("unpatched", "partial")
     license_needed = license_rename_state(data)[0] in ("unpatched", "partial")
     if not jobs and not rename_needed and not license_needed:
         if if_needed:
             base = _already_patched(target_path)
-            return _unlock_plans_after(target_path, base) if plans else base
+            return _plans_then_finalize(target_path, base) if plans else base
         return "pattern-not-found:no-unpatched-gates"
+    for _off, _fixes, _d in jobs:
+        for _delta, _blob in _fixes:
+            if _off < 0 or _delta < 0 or _off + _delta + len(_blob) > len(data):
+                return "pattern-not-found:fix-out-of-bounds"
     if _locked_win(target_path):
         return "locked: close Antigravity first (file is busy), then retry"
     err = _ensure_backup(target_path)
@@ -2304,10 +2470,15 @@ def do_unlock(target_path: Path, if_needed: bool = False, plans: bool = True) ->
         return werr
     st2, _, _ = scan_manager(target_path)
     if st2 != "patched":
-        return f"verify-failed:{st2}"
+        return _verify_failed(target_path, st2)
+    if plans:
+        # plans пишется ДО finalize: переподпись macOS должна покрывать
+        # уже итоговые байты, иначе AMFI убьёт процесс на старте.
+        base = _unlock_plans_after(target_path, "patched")
+        serr = _mac_finalize(target_path)
+        return f"{base}:{serr}" if serr else base
     serr = _mac_finalize(target_path)
-    base = "patched" if not serr else f"patched:{serr}"
-    return _unlock_plans_after(target_path, base) if plans else base
+    return "patched" if not serr else f"patched:{serr}"
 
 
 def do_patch_cli(target_path: Path) -> str:
@@ -2319,10 +2490,13 @@ def do_patch_cli(target_path: Path) -> str:
     try:
         gates = resolve_cli_gates(data, ranges, arch)
         last = "no-gate-matched"
-    except SigError as e:
+    except (SigError, SigAmbiguous) as e:
         gates, last = [], str(e)
     rename_needed = rename_state(data)[0] in ("unpatched", "partial")
     pending = [g for g in gates if g[1] == "unpatched"]
+    amb = [g[0] for g in gates if str(g[1]).startswith("ambiguous")]
+    if amb:
+        return f"pattern-not-found:ambiguous:{'+'.join(amb)}"
     if not pending and not rename_needed:
         return _already_patched(target_path) if gates else f"pattern-not-found:{last}"
     if not gates:
@@ -2338,7 +2512,7 @@ def do_patch_cli(target_path: Path) -> str:
         if werr:
             return werr
         if scan_cli(target_path)[0] != "patched":
-            return "verify-failed"
+            return _verify_failed(target_path, "")
         serr = _mac_finalize(target_path)
         return ("patched (rename)" if not serr
                 else f"patched (rename):{serr}")
@@ -2355,7 +2529,7 @@ def do_patch_cli(target_path: Path) -> str:
         return werr
     st2 = scan_cli(target_path)[0]
     if st2 != "patched":
-        return f"verify-failed:{st2}"
+        return _verify_failed(target_path, st2)
     serr = _mac_finalize(target_path)
     return "patched" if not serr else f"patched:{serr}"
 
@@ -2447,7 +2621,7 @@ def do_patch_ide(target_path: Path) -> str:
         except OSError:
             pass
     if scan_ide(target_path)[0] != "patched":
-        return "verify-failed"
+        return _verify_failed(target_path, "")
     serr = _mac_finalize(target_path)
     return "patched" if not serr else f"patched:{serr}"
 
@@ -2456,6 +2630,11 @@ def do_restore(target_path: Path) -> str:
     if target_path.suffix == ".asar":
         return asar_restore(target_path)
     bp = backup_path_for(target_path)
+    prev = target_path.with_name(target_path.name + ".agybak.prev")
+    # Бэкап мог быть ротирован старой версией патчера в уже патченый:
+    # pristine-копия тогда лежит в .prev — предпочитаем её.
+    if prev.exists() and (not bp.exists() or (_looks_patched(bp) and not _looks_patched(prev))):
+        bp = prev
     if not bp.exists():
         if sys.platform.startswith("win"):
             try:
@@ -2478,6 +2657,8 @@ def do_restore(target_path: Path) -> str:
                 _mac_strip_quarantine(bundle)
     except OSError as e:
         return f"restore-error: {e}"
+    if _looks_patched(target_path):
+        return "restored-still-patched: бэкап сам оказался пропатченным"
     return "restored"
 
 
@@ -2668,8 +2849,9 @@ def cmd_unlock(sel: str, if_needed: bool, explicit: str | None, plans: bool = Tr
 
 def cmd_restore(sel: str, explicit: str | None):
     if explicit:
-        print(f"[*] custom: {explicit}\n    -> {do_restore(Path(explicit))}")
-        return 0
+        res = do_restore(Path(explicit))
+        print(f"[*] custom: {explicit}\n    -> {res}")
+        return 0 if res == "restored" or res.startswith("restored-from-alt") else 1
     tmap = resolve_targets(sel, explicit)
     if not tmap:
         print(f"[!] цель не найдена: {sel}")
@@ -2928,8 +3110,11 @@ def _scan_ls_log(text: str):
             tm = re.search(r'([EWI])(\d{4}) (\d{2}:\d{2}:\d{2})', line)
             if tm:
                 last_ts = f"{tm.group(2)} {tm.group(3)}"
-            verdict = "token-402"
-            detail = "402"
+            # location-block старше token-402 по приоритету: поздняя строка
+            # 402 не должна затирать уже найденный отказ по региону.
+            if verdict != "location-block":
+                verdict = "token-402"
+                detail = "402"
             if not token_seen:
                 count += 1
                 token_seen = True
@@ -3014,8 +3199,25 @@ def cmd_doctor() -> int:
               f"newlines: {_newline_kind(raw) if raw is not None else '?'}")
         if ist == "unknown" and raw is not None:
             print(f"  [!] {_ide_gate_hint(ip, raw)}")
-        elif ist == "unpatched":
+            rc = 1
+        elif ist == "unpatched" or ist.startswith("partial"):
             print("  [!] IDE не пропатчен — сначала: agy-unlock-analog unlock ide")
+            rc = 1
+    cp = t.get("cli")
+    if cp is None:
+        print("  cli: не найден (это ок, если CLI не установлен)")
+    else:
+        try:
+            cst, cres, _ = scan_cli(cp)
+        except Exception:
+            cst, cres = "unknown", {}
+        cgates = ", ".join(f"{k}={v[0]}" for k, v in sorted(cres.items())) \
+            if isinstance(cres, dict) else ""
+        print(f"  cli: {cst}  {cgates}")
+        print(f"  путь: {cp}")
+        if cst != "patched":
+            print("  [!] CLI не пропатчен — сначала: agy-unlock-analog unlock cli")
+            rc = 1
 
     print("\n[2/3] лог language_server")
     logs = _ls_log_paths()
@@ -3029,6 +3231,9 @@ def cmd_doctor() -> int:
         count += c
         if v == "location-block":
             verdict = "location-block"
+            detail = detail or d
+        elif v == "token-402" and verdict != "location-block":
+            verdict = "token-402"
             detail = detail or d
         if ts and (last_ts is None or ts > last_ts):
             last_ts = ts
@@ -3165,8 +3370,12 @@ def daemon_dir() -> Path:
 
 
 def daemon_run(poll: float = 5.0, once: bool = False):
+    if not (0 < poll < float("inf")):
+        print(f"[!] недопустимый интервал поллинга: {poll}")
+        return
     print(f"[*] {TOOL_NAME} daemon: слежу за целями, интервал {poll}с (Ctrl+C — выход)")
     last: dict[str, str] = {}
+    failed_at: dict[str, float] = {}
     while True:
         try:
             t = find_all_targets()
@@ -3178,18 +3387,39 @@ def daemon_run(poll: float = 5.0, once: bool = False):
                     st = scan_manager(p)[0] if name == "manager" else scan_cli(p)[0]
                 except OSError:
                     st = "read-error"
+                except Exception as e:
+                    st = f"scan-error:{e}"
                 key = f"{name}:{str(p).lower()}"
                 if st in ("unpatched",) or st.startswith("partial"):
-                    if last.get(key) != st:
+                    # Неудачная попытка (locked/verify-failed/...) не запоминается:
+                    # повторяем не чаще раза в минуту, пока состояние не изменится.
+                    due = last.get(key) != st or \
+                        time.monotonic() - failed_at.get(key, 0.0) >= 60.0
+                    if due:
                         print(f"[!] {name} {st}: {p} — патчу…")
-                        res = do_unlock(p, True) if name == "manager" else do_patch_cli(p)
+                        try:
+                            res = do_unlock(p, True) if name == "manager" else do_patch_cli(p)
+                        except Exception as e:
+                            res = f"patch-error:{e}"
                         print(f"    -> {res}")
-                elif st.startswith(("unknown", "ambiguous", "pattern")):
+                        if patch_ok(res):
+                            failed_at.pop(key, None)
+                            last[key] = st
+                        else:
+                            failed_at[key] = time.monotonic()
+                            last[key] = st
+                            continue
+                elif st.startswith(("unknown", "ambiguous", "pattern", "scan-error")):
                     if last.get(key) != st:
+                        try:
+                            ident = f"sha8={sha8(p)} size={p.stat().st_size}"
+                        except OSError:
+                            ident = "sha8=? size=?"
                         print(f"[!] {name}: сигнатуры протухли ({st}) — "
-                              f"запусти `{TOOL_NAME} learn {name}`; "
-                              f"sha8={sha8(p)} size={p.stat().st_size}")
-                last[key] = st
+                              f"запусти `{TOOL_NAME} learn {name}`; {ident}")
+                    last[key] = st
+                else:
+                    last[key] = st
             if once:
                 break
             time.sleep(poll)
@@ -3689,6 +3919,8 @@ def _patch_plans_refusal(path, check_only=False, ranges=None):
     if ranges is None:
         try:
             ranges, _arch = exec_info(path)
+            if _arch is not None and PLANS_GATE.arch is not None and _arch != PLANS_GATE.arch:
+                return ("not-found", None)
         except Exception:
             ranges = [(0, len(data))]
     try:
@@ -3701,7 +3933,23 @@ def _patch_plans_refusal(path, check_only=False, ranges=None):
         return ("already", off)
     if check_only:
         return ("patchable", off)
+    if _locked_win(path):
+        return ("locked", off)
     bak = path.with_name(path.name + ".preplansbak")
+    # .preplansbak обязан соответствовать ТЕКУЩЕЙ сборке: устаревший от
+    # прошлого бинаря откатывал бы чужую версию поверх текущей.
+    try:
+        stale = bak.exists() and sha8(bak) != sha8(path)
+    except OSError:
+        stale = False
+    if stale:
+        prevbak = path.with_name(path.name + ".preplansbak.prev")
+        try:
+            if prevbak.exists():
+                prevbak.unlink()
+            bak.rename(prevbak)
+        except OSError:
+            pass
     if not bak.exists():
         shutil.copy2(path, bak)
     with open(path, "r+b") as fh:
@@ -3709,6 +3957,11 @@ def _patch_plans_refusal(path, check_only=False, ranges=None):
             fh.seek(off + delta)
             fh.write(fix)
         fh.flush()
+        os.fsync(fh.fileno())
+    check = path.read_bytes()
+    for delta, fix in PLANS_GATE.fixes:
+        if check[off + delta:off + delta + len(fix)] != fix:
+            return ("verify-failed", off)
     return ("patched", off)
 
 
@@ -3733,6 +3986,12 @@ def cmd_plans(path=None, check_only=False) -> int:
     if status == "patchable":
         print(f"[*] применимо @{hex(off + 8)} (запусти без --check для записи)")
         return 0
+    if status == "locked":
+        print("[!] файл занят запущенным приложением — закрой Antigravity и повтори")
+        return 1
+    if status == "verify-failed":
+        print("[!] plans записался, но повторная проверка не сошлась — файл мог измениться на лету, проверь status")
+        return 1
     if status == "ambiguous":
         print("[-] сигнатура неоднозначна, отказываюсь гадать")
         return 1
@@ -3919,7 +4178,21 @@ def _install_py_update(data: bytes, dest, expected_core: str) -> bool:
         text = data.decode("utf-8")
     except Exception:
         return False
-    if f'VERSION = "{expected_core}-analog"' not in text:
+    # VERSION обязана быть настоящим присваиванием на верхнем уровне:
+    # подстрока в комментарии/докстринге проверку проходить не должна.
+    import ast as _ast
+    try:
+        tree = _ast.parse(text)
+    except SyntaxError:
+        return False
+    want = f"{expected_core}-analog"
+    found = any(
+        isinstance(node, _ast.Assign)
+        and any(isinstance(t, _ast.Name) and t.id == "VERSION" for t in node.targets)
+        and isinstance(node.value, _ast.Constant) and node.value.value == want
+        for node in tree.body
+    )
+    if not found:
         return False
     tmp = dest.with_name(dest.name + ".new" + str(os.getpid()))
     pyc = dest.with_name(tmp.name + ".pyc")
