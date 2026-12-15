@@ -966,7 +966,6 @@ def _ctx_hex(data: bytes, off: int, ln=43) -> str:
 
 
 def cmd_learn(sel: str, explicit: str | None, apply: bool, auto: bool):
-    import json
     targets: dict[str, Path] = {}
     if explicit:
         targets = {_detect_kind(Path(explicit)): Path(explicit)}
@@ -980,7 +979,6 @@ def cmd_learn(sel: str, explicit: str | None, apply: bool, auto: bool):
     if not targets:
         print("[!] цели не найдены (попробуй --path PATH)")
         return 2
-    stored = _load_local_templates()
     rc = 0
     for kind, path in targets.items():
         print(f"[*] learn {kind}: {path}")
@@ -1488,14 +1486,14 @@ def _is_junk_name(p: Path) -> bool:
     """Бэкапы и темпы патчей не считаются целями ни под каким именем."""
     n = p.name.lower()
     return (n.endswith((".agybak", ".agybak.prev", ".ag_backup", ".agtmp",
-                        ".asar.bak", ".preplansbak", ".bak", ".orig"))
+                        ".asar.bak", ".preplansbak", ".preplansbak.prev", ".bak", ".orig"))
             or ".agtmp." in n)
 
 
 def _dedup(paths):
     seen, out = set(), []
     for p in paths:
-        if not p or not p.exists() or _is_junk_name(p):
+        if not p or not p.is_file() or _is_junk_name(p):
             continue
         try:
             k = os.path.normcase(str(p.resolve()))
@@ -1561,7 +1559,6 @@ def _ls_glob_patterns(root: Path, os_name: str) -> list[str]:
     """Glob-паттерны language_server* для одного корня. Звёздочный хвост
     ловит платформенные суффиксы (language_server_windows_x64.exe и т.п.),
     которые меняются между сборками, — решает всё равно сигнатурный скан."""
-    import glob as _g
     rel_bin = Path("resources") / "bin"
     ext_bin = Path("resources") / "app" / "extensions" / "antigravity" / "bin"
     pats = []
@@ -1628,7 +1625,6 @@ def find_manager_bins() -> list[Path]:
 
 
 def find_cli_bins() -> list[Path]:
-    name = "agy.exe" if os.name == "nt" else "agy"
     cands: list[Path] = []
     w = shutil.which("agy")
     if w:
@@ -1762,6 +1758,20 @@ def _target_groups() -> dict[str, list[Path]]:
 
 # ----------------------------------------------------- scan ---
 
+def _summarize_gate_results(results: dict) -> str:
+    """Aggregate gate states identically for manager and CLI scans."""
+    if not results:
+        return "unknown"
+    states = {value[0] for value in results.values()}
+    if states == {"patched"}:
+        return "patched"
+    if states == {"unpatched"}:
+        return "unpatched"
+    prefix = "ambiguous" if any(str(state).startswith("ambiguous") for state in states) else "partial"
+    details = "+".join(f"{name}={value[0]}" for name, value in sorted(results.items()))
+    return f"{prefix}-{details}"
+
+
 def scan_manager(path: Path):
     """Статус менеджера по байтовым гейтам + rename: patched|unpatched|partial-*|unknown.
     rename в состоянии patched засчитывается как самостоятельный механизм: если
@@ -1784,20 +1794,7 @@ def scan_manager(path: Path):
     lst, _ln = license_rename_state(data)
     if lst != "unknown":
         results["license-rename"] = (lst, None)
-    if not results:
-        return ("unknown", {}, {})
-    states = {v[0] for v in results.values()}
-    if states == {"patched"}:
-        return ("patched", results, {})
-    if states == {"unpatched"}:
-        return ("unpatched", results, {})
-    if any(str(s).startswith("ambiguous") for s in states):
-        return ("ambiguous-" + "+".join(f"{k}={v[0]}" for k, v in sorted(results.items())),
-                results, {})
-    # Остались только partial/unknown по гейтам: НЕ выбрасываем результаты
-    # в unknown — partial-rename без байтовых гейтов unlock вправе допатчить.
-    return ("partial-" + "+".join(f"{k}={v[0]}" for k, v in sorted(results.items())),
-            results, {})
+    return (_summarize_gate_results(results), results, {})
 
 
 def scan_cli(path: Path):
@@ -1819,20 +1816,7 @@ def scan_cli(path: Path):
     rst, _n = rename_state(data)
     if rst != "unknown":
         results["rename"] = (rst, None)
-    if not results:
-        return ("unknown", {}, {})
-    states = {v[0] for v in results.values()}
-    if states == {"patched"}:
-        return ("patched", results, {})
-    if states == {"unpatched"}:
-        return ("unpatched", results, {})
-    if any(str(s).startswith("ambiguous") for s in states):
-        return ("ambiguous-" + "+".join(f"{k}={v[0]}" for k, v in sorted(results.items())),
-                results, {})
-    # Остались только partial/unknown по гейтам: НЕ выбрасываем результаты
-    # в unknown — partial-rename без байтовых гейтов unlock вправе допатчить.
-    return ("partial-" + "+".join(f"{k}={v[0]}" for k, v in sorted(results.items())),
-            results, {})
+    return (_summarize_gate_results(results), results, {})
 
 
 def _ide_bytes_for_ex(path: Path) -> tuple[bytes | None, str | None]:
@@ -2049,16 +2033,20 @@ def backup_path_for(target: Path) -> Path:
 
 def _looks_patched(target: Path) -> bool:
     """True, если цель уже (частично) пропатчена: pristine-бэкап из неё не сделать."""
+    name = target.name.lower()
+    for suffix in (".agybak.prev", ".agybak"):
+        if name.endswith(suffix):
+            name = name[:-len(suffix)]
+            break
     try:
-        if target.suffix.lower() in (".js", ".asar"):
-            st = scan_ide(target)[0]
-        else:
-            st = scan_manager(target)[0]
-            if st in ("unknown", "not-found"):
-                st = scan_cli(target)[0]
+        scanners = (scan_ide,) if name.endswith((".js", ".asar")) else (scan_manager, scan_cli)
+        for scanner in scanners:
+            st = scanner(target)[0]
+            if st == "patched" or st.startswith("partial"):
+                return True
     except Exception:
         return False
-    return st == "patched" or st.startswith("partial")
+    return False
 
 
 def _copy_atomic(src: Path, dst: Path) -> None:
@@ -2499,23 +2487,8 @@ def do_patch_cli(target_path: Path) -> str:
         return f"pattern-not-found:ambiguous:{'+'.join(amb)}"
     if not pending and not rename_needed:
         return _already_patched(target_path) if gates else f"pattern-not-found:{last}"
-    if not gates:
-        # rename-гейт самодостаточен (confeden): если байтовых гейтов в
-        # этой сборке нет, переименование поля снимает блокировку одно.
-        if _locked_win(target_path):
-            return "locked: close Antigravity CLI first (file is busy), then retry"
-        err = _ensure_backup(target_path)
-        if err:
-            return err
-        new, _cnt = _apply_rename(data)
-        werr = _mac_write(target_path, new)
-        if werr:
-            return werr
-        if scan_cli(target_path)[0] != "patched":
-            return _verify_failed(target_path, "")
-        serr = _mac_finalize(target_path)
-        return ("patched (rename)" if not serr
-                else f"patched (rename):{serr}")
+    # A rename-only build shares the same write/verify transaction as byte gates.
+    rename_only = not gates
     if _locked_win(target_path):
         return "locked: close Antigravity CLI first (file is busy), then retry"
     err = _ensure_backup(target_path)
@@ -2529,9 +2502,10 @@ def do_patch_cli(target_path: Path) -> str:
         return werr
     st2 = scan_cli(target_path)[0]
     if st2 != "patched":
-        return _verify_failed(target_path, st2)
+        return _verify_failed(target_path, "" if rename_only else st2)
     serr = _mac_finalize(target_path)
-    return "patched" if not serr else f"patched:{serr}"
+    base = "patched (rename)" if rename_only else "patched"
+    return base if not serr else f"{base}:{serr}"
 
 
 def _ide_cache_dirs():
@@ -2720,17 +2694,28 @@ def _arch_of(path: Path) -> str | None:
     return arch
 
 
+def _scan_target(kind: str, path: Path):
+    """Dispatch at call time so scanner substitutions stay effective."""
+    scanner = {"manager": scan_manager, "cli": scan_cli, "ide": scan_ide}[kind]
+    status, results, info = scanner(path)
+    if kind == "cli" and isinstance(results, tuple):
+        results = results[1]  # Legacy CLI result shape.
+    return status, results, info
+
+
+def _patch_target(kind: str, path: Path, if_needed: bool = False, plans: bool = True) -> str:
+    if kind == "manager":
+        return do_unlock(path, if_needed=if_needed, plans=plans)
+    if kind == "cli":
+        return do_patch_cli(path)
+    return do_patch_ide(path)
+
+
 def cmd_status(explicit: str | None = None):
     if explicit:
         p = Path(explicit)
         kind = _detect_kind(p)
-        if kind == "ide":
-            st, res, _ = scan_ide(p)
-        elif kind == "cli":
-            st, res, _ = scan_cli(p)
-            res = res[1] if isinstance(res, tuple) else res
-        else:
-            st, res, _ = scan_manager(p)
+        st, res, _ = _scan_target(kind, p)
         size = p.stat().st_size if p.exists() else 0
         print(f"[{TOOL_NAME}] {p}")
         print(f"  статус: {st}  размер: {human_size(size) if size else '-'}")
@@ -2751,13 +2736,7 @@ def cmd_status(explicit: str | None = None):
             print(f"— {labels[name]}: не найдено")
             continue
         p = paths[0]
-        if name == "manager":
-            st, res, _ = scan_manager(p)
-        elif name == "cli":
-            st, res, _ = scan_cli(p)
-            res = res[1] if isinstance(res, tuple) else res
-        else:
-            st, res, _ = scan_ide(p)
+        st, res, _ = _scan_target(name, p)
         size = p.stat().st_size if p.exists() else 0
         bp = backup_path_for(p)
         print(f"— {labels[name]}:")
@@ -2811,12 +2790,7 @@ def cmd_unlock(sel: str, if_needed: bool, explicit: str | None, plans: bool = Tr
     if explicit:
         p = Path(explicit)
         kind = _detect_kind(p)
-        if kind == "ide":
-            res = do_patch_ide(p)
-        elif kind == "cli":
-            res = do_patch_cli(p)
-        else:
-            res = do_unlock(p, if_needed, plans=plans)
+        res = _patch_target(kind, p, if_needed=if_needed, plans=plans)
         print(f"[*] {kind}: {p}\n    -> {res}")
         return 0 if patch_ok(res) else 1
     if not tmap:
@@ -2825,12 +2799,7 @@ def cmd_unlock(sel: str, if_needed: bool, explicit: str | None, plans: bool = Tr
     rc = 0
     for name, path in tmap.items():
         print(f"[*] {name}: {path}")
-        if name == "manager":
-            res = do_unlock(path, if_needed=if_needed, plans=plans)
-        elif name == "cli":
-            res = do_patch_cli(path)
-        else:
-            res = do_patch_ide(path)
+        res = _patch_target(name, path, if_needed=if_needed, plans=plans)
         print(f"    -> {res}")
         if not patch_ok(res):
             rc = 1
@@ -2847,11 +2816,15 @@ def cmd_unlock(sel: str, if_needed: bool, explicit: str | None, plans: bool = Tr
     return rc
 
 
+def _restore_ok(result: str) -> bool:
+    return result in ("restored", "restored-asar") or result.startswith("restored-from-alt:")
+
+
 def cmd_restore(sel: str, explicit: str | None):
     if explicit:
         res = do_restore(Path(explicit))
         print(f"[*] custom: {explicit}\n    -> {res}")
-        return 0 if res == "restored" or res.startswith("restored-from-alt") else 1
+        return 0 if _restore_ok(res) else 1
     tmap = resolve_targets(sel, explicit)
     if not tmap:
         print(f"[!] цель не найдена: {sel}")
@@ -2861,7 +2834,7 @@ def cmd_restore(sel: str, explicit: str | None):
         print(f"[*] {name}: {path}")
         res = do_restore(path)
         print(f"    -> {res}")
-        if not res.startswith(("restored", "restored-from-alt")):
+        if not _restore_ok(res):
             rc = 1
     return rc
 
@@ -3372,7 +3345,7 @@ def daemon_dir() -> Path:
 def daemon_run(poll: float = 5.0, once: bool = False):
     if not (0 < poll < float("inf")):
         print(f"[!] недопустимый интервал поллинга: {poll}")
-        return
+        return 2
     print(f"[*] {TOOL_NAME} daemon: слежу за целями, интервал {poll}с (Ctrl+C — выход)")
     last: dict[str, str] = {}
     failed_at: dict[str, float] = {}
@@ -3426,6 +3399,7 @@ def daemon_run(poll: float = 5.0, once: bool = False):
         except KeyboardInterrupt:
             print("\n[*] daemon остановлен")
             break
+    return 0
 
 
 def _run_win(cmd: list[str]):
@@ -4344,15 +4318,7 @@ def cmd_update() -> int:
     return 1
 
 
-def main(argv=None):
-    if sys.platform.startswith("win"):
-        # schtasks отдаёт cp866/cp1251, errors="replace" даёт U+FFFD —
-        # без этого print падал бы в cp1251-консоли
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog=TOOL_NAME, description="Analog Antigravity Unlock v2 (manager+cli+ide)")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status", help="статус всех целей").add_argument("--path", default=None)
@@ -4387,18 +4353,36 @@ def main(argv=None):
     p_pl = sub.add_parser("plans", help="ЭКСПЕРИМЕНТАЛЬНО: патч отказа unified sign-in (2.40)")
     p_pl.add_argument("--path", default=None)
     p_pl.add_argument("--check", action="store_true", help="только проверить применимость")
+    return ap
+
+
+def _startup_autoupdate() -> None:
+    """Report startup update failures without interrupting the selected command."""
+    try:
+        result = autoupdate_check()
+        if result.startswith("updated "):
+            print(f"[+] обновлено до {result[8:]}, перезапусти патчер")
+        elif result == "error":
+            print(f"[*] ошибка автообновления, подробности: {_autoupdate_error_path()}")
+    except Exception as error:
+        _write_error_log(_autoupdate_error_path(),
+                         [f"startup hook: {error!r}", traceback.format_exc()])
+        print(f"[*] ошибка автообновления, подробности: {_autoupdate_error_path()}")
+
+
+def main(argv=None):
+    if sys.platform.startswith("win"):
+        # schtasks отдаёт cp866/cp1251, errors="replace" даёт U+FFFD —
+        # без этого print падал бы в cp1251-консоли
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    ap = _build_parser()
     args = ap.parse_args(argv)
     if args.cmd not in ("version", "update"):
-        try:
-            _r = autoupdate_check()
-            if _r.startswith("updated "):
-                print(f"[+] обновлено до {_r[8:]}, перезапусти патчер")
-            elif _r == "error":
-                print(f"[*] ошибка автообновления, подробности: {_autoupdate_error_path()}")
-        except Exception as _e:
-            _write_error_log(_autoupdate_error_path(),
-                             [f"startup hook: {_e!r}", traceback.format_exc()])
-            print(f"[*] ошибка автообновления, подробности: {_autoupdate_error_path()}")
+        _startup_autoupdate()
     if args.cmd is None:
         interactive()
         return 0
@@ -4420,8 +4404,7 @@ def main(argv=None):
             daemon_status()
             return 0
         if args.op in ("run", "refresh"):
-            daemon_run(poll=args.poll, once=(args.op == "refresh"))
-            return 0
+            return daemon_run(poll=args.poll, once=(args.op == "refresh"))
     if args.cmd == "prune":
         return daemon_uninstall()
     if args.cmd == "learn":
