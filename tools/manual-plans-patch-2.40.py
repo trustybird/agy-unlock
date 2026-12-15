@@ -13,7 +13,7 @@ made before writing (.preplansbak = standard-patched state, restore = copy
 it back over language_server.exe). Clean original stays in .agybak (patcher).
 
 Prerequisites: Antigravity 2.40.0, standard patch already applied
-(rename + AUTH v2 via agy-unlock-analog >= 2.4.0), app fully closed.
+(rename + AUTH v2 via agysha >= 2.4.0), app fully closed.
 
 Usage: python manual-plans-patch-2.40.py [--check] [--path PATH] [--force]
 """

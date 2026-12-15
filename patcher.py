@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-agy-unlock-analog v2 — открытый аналог Antigravity Unlock.
+Agysha - unlock Antigravity.
 
 Покрывает три цели:
 - manager (Antigravity 2.0, language_server): ДВА x64-гейта + ARM64
@@ -99,8 +99,8 @@ import traceback
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.4.13-analog"
-TOOL_NAME = "agy-unlock-analog"
+VERSION = "2.4.13"
+TOOL_NAME = "agysha"
 SIGPACK_FORMAT = 1
 
 # ---------------------------------------------------------------- gates ---
@@ -2155,7 +2155,7 @@ def _mac_sudo_hint(path: Path) -> str:
     return (
         f"macOS blocked writing {path}.\n"
         f"    1. Close Antigravity completely.\n"
-        f"    2. Try running with sudo: sudo agy-unlock-analog unlock all\n"
+        f"    2. Try running with sudo: sudo {TOOL_NAME} unlock all\n"
         f"    3. On macOS 13+ (Ventura/Sonoma/Sequoia): System Settings -> Privacy & Security -> "
         f"App Management -> enable Terminal, then retry.\n"
         f"    4. If flags are locked: sudo chflags -R nouchg {bundle}"
@@ -3159,7 +3159,7 @@ def cmd_doctor() -> int:
         print(f"  manager: {st}  {gates}")
         print(f"  путь: {p}")
         if st != "patched":
-            print("  [!] не пропатчен — сначала: agy-unlock-analog unlock all")
+            print(f"  [!] не пропатчен — сначала: {TOOL_NAME} unlock all")
             rc = 1
     ip = t.get("ide")
     if ip is None:
@@ -3174,7 +3174,7 @@ def cmd_doctor() -> int:
             print(f"  [!] {_ide_gate_hint(ip, raw)}")
             rc = 1
         elif ist == "unpatched" or ist.startswith("partial"):
-            print("  [!] IDE не пропатчен — сначала: agy-unlock-analog unlock ide")
+            print(f"  [!] IDE не пропатчен — сначала: {TOOL_NAME} unlock ide")
             rc = 1
     cp = t.get("cli")
     if cp is None:
@@ -3189,7 +3189,7 @@ def cmd_doctor() -> int:
         print(f"  cli: {cst}  {cgates}")
         print(f"  путь: {cp}")
         if cst != "patched":
-            print("  [!] CLI не пропатчен — сначала: agy-unlock-analog unlock cli")
+            print(f"  [!] CLI не пропатчен — сначала: {TOOL_NAME} unlock cli")
             rc = 1
 
     print("\n[2/3] лог language_server")
@@ -3530,7 +3530,7 @@ def daemon_status():
             print("[*] демон: установлен (schtasks)")
             print(((r.stdout or "") + (r.stderr or ""))[-3000:])
         else:
-            print("[*] демон: не установлен\n    установка: agy-unlock-analog daemon install")
+            print(f"[*] демон: не установлен\n    установка: {TOOL_NAME} daemon install")
     elif sys.platform == "darwin":
         plist = Path.home() / "Library" / "LaunchAgents" / f"com.{TOOL_NAME}.plist"
         print(f"[*] демон: {'установлен' if plist.exists() else 'не установлен'} ({plist})")
@@ -3592,12 +3592,12 @@ def _kv(label: str, value: str, color: str = ""):
 
 
 def _banner():
-    print(_c("Region bypass for Antigravity", "green", "bold"))
+    print(_c("Agysha - unlock Antigravity", "green", "bold"))
     print(_c("Clean - No keys - No telemetry", "green"))
     print(_c(f"{TOOL_NAME} {VERSION}", "white"))
     print("+------------------------------+-------------------------------------+")
     print("| " + _c("Repo", "yellow") + "    " +
-          _c("github.com/trustybird/agy-unlock", "white") + "          |")
+          _c("github.com/Ezhuk1/agysha", "white") + "                 |")
     print("+------------------------------+-------------------------------------+")
 
 
@@ -3974,9 +3974,9 @@ def cmd_plans(path=None, check_only=False) -> int:
 
 
 # ------------------------------------------------- autoupdate ---
-UPDATE_REPO = "trustybird/agy-unlock"
+UPDATE_REPO = "Ezhuk1/agysha"
 UPDATE_CHECK_INTERVAL = 24 * 3600
-UPDATE_ENV = "AGY_UNLOCK_NO_UPDATE"
+UPDATE_ENV = "AGYSHA_NO_UPDATE"
 _DOWNLOAD_TOTAL_TIMEOUT = 180
 
 
@@ -4097,9 +4097,9 @@ def _fetch_latest_release(timeout=5, _open=None, _errlog=None):
         tag = final.rstrip("/").rsplit("/tag/", 1)[-1]
         if tag and tag != "latest":
             return {"tag_name": tag, "assets": [{
-                "name": "agy-unlock-analog.exe",
+                "name": "agysha.exe",
                 "browser_download_url":
-                    f"https://github.com/{UPDATE_REPO}/releases/download/{tag}/agy-unlock-analog.exe",
+                    f"https://github.com/{UPDATE_REPO}/releases/download/{tag}/agysha.exe",
             }]}
     except Exception as e:
         _note(f"fallback: {e!r}")
@@ -4159,7 +4159,7 @@ def _install_py_update(data: bytes, dest, expected_core: str) -> bool:
         tree = _ast.parse(text)
     except SyntaxError:
         return False
-    want = f"{expected_core}-analog"
+    want = expected_core
     found = any(
         isinstance(node, _ast.Assign)
         and any(isinstance(t, _ast.Name) and t.id == "VERSION" for t in node.targets)
@@ -4240,7 +4240,7 @@ def _install_update(release, _open=None, _errlog=None) -> bool:
         core = ".".join(str(x) for x in _ver_core(tag))
         opener = _open or urllib.request.urlopen
         if getattr(sys, "frozen", False):
-            asset = _release_asset(release, "agy-unlock-analog.exe")
+            asset = _release_asset(release, "agysha.exe")
             url = asset.get("browser_download_url") if asset else None
             if not url:
                 return _fail("exe asset not found in release")
@@ -4282,8 +4282,9 @@ def _install_update(release, _open=None, _errlog=None) -> bool:
 
 
 def autoupdate_check(force=False, _open=None, _now=None) -> str:
-    env = os.environ.get(UPDATE_ENV, "")
-    if not force and env and env != "0":
+    disabled = any(os.environ.get(key, "") not in ("", "0")
+                   for key in (UPDATE_ENV, "AGY_UNLOCK_NO_UPDATE"))
+    if not force and disabled:
         return "skipped"
     _cleanup_old_exe()
     now = time.time() if _now is None else _now
@@ -4319,7 +4320,7 @@ def cmd_update() -> int:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog=TOOL_NAME, description="Analog Antigravity Unlock v2 (manager+cli+ide)")
+    ap = argparse.ArgumentParser(prog=TOOL_NAME, description="Agysha - unlock Antigravity (manager+cli+ide)")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status", help="статус всех целей").add_argument("--path", default=None)
     p_u = sub.add_parser("unlock", help="пропатчить")

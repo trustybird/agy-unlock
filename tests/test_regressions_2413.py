@@ -347,7 +347,7 @@ class SigpackValidationTests(unittest.TestCase):
                 self.assertEqual(p._load_local_templates(), {})
 
     def test_py_update_rejects_version_in_comment(self):
-        payload = b'# VERSION = "9.9.9-analog"\nVERSION = "1.0.0-analog"\nX = 1\n'
+        payload = b'# VERSION = "9.9.9"\nVERSION = "1.0.0"\nX = 1\n'
         with tempfile.TemporaryDirectory() as td:
             dest = pathlib.Path(td) / "patcher.py"
             dest.write_bytes(b"OLD\n")

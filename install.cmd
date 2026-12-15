@@ -1,27 +1,27 @@
 @echo off
-REM agy-unlock-analog installer (Windows CMD)
+REM Agysha installer (Windows CMD)
 REM One-line install:
-REM   curl -fsSL https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.cmd -o install.cmd && install.cmd && del install.cmd
+REM   curl -fsSL https://raw.githubusercontent.com/Ezhuk1/agysha/main/install.cmd -o install.cmd && install.cmd && del install.cmd
 REM Local:  install.cmd
 setlocal EnableDelayedExpansion
 
-set "DEFAULT_BASE=https://raw.githubusercontent.com/trustybird/agy-unlock/main"
-if "%AGY_ANALOG_BASE_URL%"=="" (set "BASE=%DEFAULT_BASE%") else (set "BASE=%AGY_ANALOG_BASE_URL%")
+set "DEFAULT_BASE=https://raw.githubusercontent.com/Ezhuk1/agysha/main"
+if "%AGYSHA_BASE_URL%"=="" (set "BASE=%DEFAULT_BASE%") else (set "BASE=%AGYSHA_BASE_URL%")
 set "SCRIPTDIR=%~dp0"
 set "LOCALPATCHER=%SCRIPTDIR%patcher.py"
 if not exist "%LOCALPATCHER%" set "LOCALPATCHER=%CD%\patcher.py"
 
-set "DIR=%LOCALAPPDATA%\Programs\agy-unlock-analog"
+set "DIR=%LOCALAPPDATA%\Programs\agysha"
 if not exist "%DIR%" mkdir "%DIR%"
-set "DESTPY=%DIR%\agy-unlock-analog.py"
-set "DESTCMD=%DIR%\agy-unlock-analog.cmd"
+set "DESTPY=%DIR%\agysha.py"
+set "DESTCMD=%DIR%\agysha.cmd"
 
 if exist "%LOCALPATCHER%" (
   echo Installing from local file: %LOCALPATCHER%
   copy /Y "%LOCALPATCHER%" "%DESTPY%" >nul
 ) else (
   if "%BASE%"=="" (
-    echo patcher.py not found; set AGY_ANALOG_BASE_URL=https://host/dir or run from repo dir
+    echo patcher.py not found; set AGYSHA_BASE_URL=https://host/dir or run from repo dir
     exit /b 1
   )
   echo Downloading patcher.py from %BASE%/...
@@ -30,7 +30,7 @@ if exist "%LOCALPATCHER%" (
 )
 
 echo @echo off> "%DESTCMD%"
-echo python "%%~dp0agy-unlock-analog.py" %%*>> "%DESTCMD%"
+echo python "%%~dp0agysha.py" %%*>> "%DESTCMD%"
 
 REM setx обрезает PATH до 1024 знаков - пишем через PowerShell без лимита.
 powershell -NoProfile -Command "$d=$env:DIR; $p=[Environment]::GetEnvironmentVariable('Path','User'); if(-not $p){$p=''}; if(($p -split ';') -notcontains $d){[Environment]::SetEnvironmentVariable('Path', ($p+';'+$d), 'User'); 'Added to PATH (restart the terminal to pick it up).'}"
@@ -70,5 +70,5 @@ echo   WARN: language_server.exe still running; locked files will be skipped.
 python "%DESTPY%" unlock all
 echo.
 echo Next steps:
-echo   agy-unlock-analog status           - check state
+echo   agysha status           - check state
 endlocal

@@ -1,12 +1,12 @@
-# agy-unlock-analog installer (Windows PowerShell)
+# Agysha installer (Windows PowerShell)
 # One-line install:
-#   irm https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Ezhuk1/agysha/main/install.ps1 | iex
 # Local:  .\install.ps1
-# Override:  $env:AGY_ANALOG_BASE_URL='https://host/dir'; irm ... | iex
+# Override:  $env:AGYSHA_BASE_URL='https://host/dir'; irm ... | iex
 $ErrorActionPreference = 'Stop'
 
-$DefaultBase = 'https://raw.githubusercontent.com/trustybird/agy-unlock/main'
-$Base = if ($env:AGY_ANALOG_BASE_URL) { $env:AGY_ANALOG_BASE_URL } else { $DefaultBase }
+$DefaultBase = 'https://raw.githubusercontent.com/Ezhuk1/agysha/main'
+$Base = if ($env:AGYSHA_BASE_URL) { $env:AGYSHA_BASE_URL } else { $DefaultBase }
 $InvPath = $MyInvocation.MyCommand.Path
 $ScriptDir = if ($InvPath) { Split-Path -Parent $InvPath } else { '' }
 $LocalPatcher = if ($ScriptDir) { Join-Path $ScriptDir 'patcher.py' } else { '' }
@@ -16,10 +16,10 @@ if ($LocalPatcher -and (Test-Path $LocalPatcher)) {
   $LocalPatcher = Join-Path (Get-Location) 'patcher.py'
 }
 
-$dir = Join-Path $env:LOCALAPPDATA 'Programs\agy-unlock-analog'
+$dir = Join-Path $env:LOCALAPPDATA 'Programs\agysha'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-$destPy = Join-Path $dir 'agy-unlock-analog.py'
-$destCmd = Join-Path $dir 'agy-unlock-analog.cmd'
+$destPy = Join-Path $dir 'agysha.py'
+$destCmd = Join-Path $dir 'agysha.cmd'
 
 if (Test-Path $LocalPatcher) {
   Write-Host "Installing from local file: $LocalPatcher"
@@ -28,11 +28,11 @@ if (Test-Path $LocalPatcher) {
   Write-Host "Downloading patcher.py from $Base/..."
   Invoke-WebRequest -Uri "$Base/patcher.py" -OutFile $destPy -UseBasicParsing
 } else {
-  throw "patcher.py not found nearby; set `$env:AGY_ANALOG_BASE_URL='https://host/dir' or run from repo dir"
+  throw "patcher.py not found nearby; set `$env:AGYSHA_BASE_URL='https://host/dir' or run from repo dir"
 }
 
 # .cmd wrapper so it works without typing python
-$cmdContent = "@echo off`r`npython `"%~dp0agy-unlock-analog.py`" %*`r`n"
+$cmdContent = "@echo off`r`npython `"%~dp0agysha.py`" %*`r`n"
 Set-Content -Path $destCmd -Value $cmdContent -Encoding Ascii
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -84,4 +84,4 @@ if (-not $stopped) {
 }
 Write-Host ""
 Write-Host "Next steps:"
-Write-Host "  agy-unlock-analog status           # check state"
+Write-Host "  agysha status           # check state"

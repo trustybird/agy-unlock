@@ -76,8 +76,8 @@ def _release(tag="v9.9.9"):
     return {
         "tag_name": tag,
         "assets": [{
-            "name": "agy-unlock-analog.exe",
-            "browser_download_url": "https://example.invalid/agy-unlock-analog.exe",
+            "name": "agysha.exe",
+            "browser_download_url": "https://example.invalid/agysha.exe",
             "digest": "sha256:" + "ab" * 32,
         }],
     }
@@ -102,7 +102,7 @@ class FetchLatestTests(unittest.TestCase):
         op = _opener(rel)
         got = p._fetch_latest_release(_open=op)
         self.assertEqual(got, rel)
-        self.assertIn("api.github.com/repos/trustybird/agy-unlock/releases/latest",
+        self.assertIn("api.github.com/repos/Ezhuk1/agysha/releases/latest",
                       op.calls[0][0].full_url)
         self.assertEqual(op.calls[0][1], 5)  # timeout доходит до opener
 
@@ -117,7 +117,7 @@ class FetchLatestTests(unittest.TestCase):
     def test_api_down_fallback_to_redirect_tag(self):
         class RedirectResp(_FakeResp):
             def geturl(self):
-                return "https://github.com/trustybird/agy-unlock/releases/tag/v9.9.9"
+                return "https://github.com/Ezhuk1/agysha/releases/tag/v9.9.9"
 
         def op(req, timeout=None):
             if "api.github.com" in req.full_url:
@@ -126,20 +126,20 @@ class FetchLatestTests(unittest.TestCase):
 
         got = p._fetch_latest_release(_open=op)
         self.assertEqual(got["tag_name"], "v9.9.9")
-        asset = p._release_asset(got, "agy-unlock-analog.exe")
+        asset = p._release_asset(got, "agysha.exe")
         self.assertTrue(asset["browser_download_url"].endswith(
-            "/releases/download/v9.9.9/agy-unlock-analog.exe"))
+            "/releases/download/v9.9.9/agysha.exe"))
         self.assertNotIn("digest", asset)
 
 
 class ReleaseAssetTests(unittest.TestCase):
     def test_found(self):
-        asset = p._release_asset(_release(), "agy-unlock-analog.exe")
-        self.assertEqual(asset["name"], "agy-unlock-analog.exe")
+        asset = p._release_asset(_release(), "agysha.exe")
+        self.assertEqual(asset["name"], "agysha.exe")
 
     def test_missing(self):
         self.assertIsNone(p._release_asset(_release(), "nope.exe"))
-        self.assertIsNone(p._release_asset({}, "agy-unlock-analog.exe"))
+        self.assertIsNone(p._release_asset({}, "agysha.exe"))
 
 
 class AutoupdateCheckTests(unittest.TestCase):
@@ -197,8 +197,8 @@ class AutoupdateCheckTests(unittest.TestCase):
 
 def _py_payload(ver="9.9.9", broken=False):
     if broken:
-        return f'VERSION = "{ver}-analog"\ndef broken(:\n'.encode("utf-8")
-    return f'VERSION = "{ver}-analog"\nX = 1\n'.encode("utf-8")
+        return f'VERSION = "{ver}"\ndef broken(:\n'.encode("utf-8")
+    return f'VERSION = "{ver}"\nX = 1\n'.encode("utf-8")
 
 
 class InstallPyTests(unittest.TestCase):
@@ -229,7 +229,7 @@ class InstallPyTests(unittest.TestCase):
 class InstallExeTests(unittest.TestCase):
     def test_rename_trick(self):
         with tempfile.TemporaryDirectory() as td:
-            dest = pathlib.Path(td) / "agy-unlock-analog.exe"
+            dest = pathlib.Path(td) / "agysha.exe"
             newf = pathlib.Path(td) / "new.exe"
             dest.write_bytes(b"OLD")
             newf.write_bytes(b"NEWX")
@@ -309,7 +309,7 @@ class StampOnAttemptTests(unittest.TestCase):
 
 class FrozenInstallTests(unittest.TestCase):
     def _install(self, td, release, payload):
-        dest = pathlib.Path(td) / "agy-unlock-analog.exe"
+        dest = pathlib.Path(td) / "agysha.exe"
         dest.write_bytes(b"OLD")
         calls = []
 
@@ -323,7 +323,7 @@ class FrozenInstallTests(unittest.TestCase):
         return ok, dest, calls
 
     def _rel(self, digest):
-        asset = {"name": "agy-unlock-analog.exe",
+        asset = {"name": "agysha.exe",
                  "browser_download_url": "https://example.invalid/x.exe"}
         if digest is not None:
             asset["digest"] = digest
@@ -356,7 +356,7 @@ class FrozenInstallTests(unittest.TestCase):
 class ExeRestoreTests(unittest.TestCase):
     def test_failed_second_replace_restores_original(self):
         with tempfile.TemporaryDirectory() as td:
-            dest = pathlib.Path(td) / "agy-unlock-analog.exe"
+            dest = pathlib.Path(td) / "agysha.exe"
             dest.write_bytes(b"OLD")
             missing = pathlib.Path(td) / "nope.exe"
             self.assertFalse(p._install_exe_update(missing, dest))

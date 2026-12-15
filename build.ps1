@@ -1,10 +1,10 @@
-# agy-unlock-analog exe builder (Windows PowerShell)
+# Agysha exe builder (Windows PowerShell)
 # Run from repo dir:  .\build.ps1
-# Output: dist\agy-unlock-analog.exe (upload it to GitHub Release manually)
+# Output: dist\agysha.exe (upload it to GitHub Release manually)
 $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Dist = Join-Path $Root 'dist\agy-unlock-analog.exe'
+$Dist = Join-Path $Root 'dist\agysha.exe'
 
 function Step($n, $total, $msg) {
   Write-Host ""
@@ -24,11 +24,11 @@ Write-Host "  OK" -ForegroundColor Green
 Step 3 4 "Building exe (onefile, this takes a minute)..."
 Push-Location $Root
 try {
-  & python -m PyInstaller --noconfirm --onefile --console --name agy-unlock-analog --noupx patcher.py
+  & python -m PyInstaller --noconfirm --onefile --console --name agysha --noupx patcher.py
 } finally {
   Pop-Location
 }
-if (-not (Test-Path $Dist)) { throw 'Build failed - dist\agy-unlock-analog.exe not found' }
+if (-not (Test-Path $Dist)) { throw 'Build failed - dist\agysha.exe not found' }
 Write-Host "  OK" -ForegroundColor Green
 
 Step 4 4 "Verifying..."
@@ -41,4 +41,4 @@ Write-Host "  SHA256:  $hash" -ForegroundColor Green
 Write-Host "  Version: $verOut" -ForegroundColor Green
 
 Write-Host ""
-Write-Host "Done. Upload dist\agy-unlock-analog.exe to GitHub Release manually." -ForegroundColor Yellow
+Write-Host "Done. Upload dist\agysha.exe to GitHub Release manually." -ForegroundColor Yellow

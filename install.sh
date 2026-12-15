@@ -1,13 +1,13 @@
 #!/bin/sh
-# agy-unlock-analog installer (Linux/macOS)
+# Agysha installer (Linux/macOS)
 # One-line install:
-#   curl -fsSL https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Ezhuk1/agysha/main/install.sh | bash
 # Local:  sh install.sh
-# Override:  AGY_ANALOG_BASE_URL=https://host/dir sh install.sh
+# Override:  AGYSHA_BASE_URL=https://host/dir sh install.sh
 set -eu
-DEFAULT_BASE_URL="https://raw.githubusercontent.com/trustybird/agy-unlock/main"
-BASE_URL="${AGY_ANALOG_BASE_URL:-$DEFAULT_BASE_URL}"
-BIN_NAME="agy-unlock-analog"
+DEFAULT_BASE_URL="https://raw.githubusercontent.com/Ezhuk1/agysha/main"
+BASE_URL="${AGYSHA_BASE_URL:-$DEFAULT_BASE_URL}"
+BIN_NAME="agysha"
 SRC_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || pwd)"
 
 err() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -47,7 +47,7 @@ elif [ -n "$BASE_URL" ]; then
   cp "$tmp" "$dest"
   trap - EXIT
 else
-  err "patcher.py not found nearby; set AGY_ANALOG_BASE_URL=https://host/dir or run from repo dir"
+  err "patcher.py not found nearby; set AGYSHA_BASE_URL=https://host/dir or run from repo dir"
 fi
 
 chmod +x "$dest"
@@ -74,7 +74,7 @@ stop_backend() {
       [ "$p" = "$$" ] && continue
       cmdline=$(ps -p "$p" -o command= 2>/dev/null || true)
       case "$cmdline" in
-        *install.sh*|*agy-unlock*|*patcher.py*) continue ;;
+        *install.sh*|*agysha*|*patcher.py*) continue ;;
       esac
       found="$found $p"
       kill "$p" 2>/dev/null || true
@@ -97,6 +97,6 @@ if ! "$dest" unlock all; then
 fi
 
 printf '\nNext steps:\n'
-printf '  agy-unlock-analog status           # check state\n'
-printf '  agy-unlock-analog doctor           # diagnose "patched but ineligible"\n'
-printf '  agy-unlock-analog daemon install   # re-patch automatically after updates\n'
+printf '  agysha status           # check state\n'
+printf '  agysha doctor           # diagnose "patched but ineligible"\n'
+printf '  agysha daemon install   # re-patch automatically after updates\n'

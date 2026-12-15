@@ -2,7 +2,7 @@
 # Candidate: CMP_OFF cmp dword [rdx+0x60],1 / nop / jne -> jne becomes nop*6.
 # Confidence LOW-MEDIUM (see python version notes). Backup .preplansbak made
 # before writing; restore = copy it back over language_server.exe.
-# Prerequisites: Antigravity 2.40.0, standard patch applied (agy-unlock-analog
+# Prerequisites: Antigravity 2.40.0, standard patch applied (agysha
 # >= 2.4.0 unlock), app fully closed.
 # Usage: powershell -ExecutionPolicy Bypass -File manual-plans-patch-2.40.ps1 [-Check] [-Path <ls.exe>] [-Force]
 param(
