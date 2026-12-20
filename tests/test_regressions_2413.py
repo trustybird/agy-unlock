@@ -172,6 +172,7 @@ class DoctorRegressionTests(unittest.TestCase):
             log = pathlib.Path(td) / "language_server.log"
             log.write_text(log_text, encoding="utf-8")
             google = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("142.251.127.95", 443))]
+            # doctor смотрит и состояние обхода: в тесте оно пустое, а не как на машине
             with mock.patch.object(p, "find_all_targets", return_value={
                     "manager": pathlib.Path(td) / "ls.exe",
                     "ide": pathlib.Path(td) / "main.js",
@@ -184,6 +185,8 @@ class DoctorRegressionTests(unittest.TestCase):
                 mock.patch.object(p, "_ide_version", return_value=((1, 107, 0), "1.107.0")), \
                 mock.patch.object(p, "_ide_bytes_for_ex", return_value=(b"x", "")), \
                 mock.patch.object(p, "_ls_log_paths", return_value=[log]), \
+                mock.patch.object(p, "_net_state_path",
+                                  return_value=pathlib.Path(td) / "net.json"), \
                 mock.patch.object(p.socket, "getaddrinfo", return_value=google):
                 buf = io.StringIO()
                 with redirect_stdout(buf):

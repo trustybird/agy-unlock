@@ -765,8 +765,13 @@ def _hex_parse(s: str) -> tuple[bytes, tuple[int, ...]]:
 def _state_dir() -> Path:
     """Каталог состояния: рядом со скриптом (один вид у Store- и Win32-процессов).
     Roaming у Microsoft Store Python виртуализируется — для learned-шаблонов
-    это даёт рассинхрон вида между powershell и python, поэтому только fallback."""
-    here = Path(__file__).resolve().parent
+    это даёт рассинхрон вида между powershell и python, поэтому только fallback.
+    В exe-сборке путь скрипта — временный каталог распаковки (_MEI…), он
+    исчезает при выходе: состояние берём рядом с exe."""
+    if getattr(sys, "frozen", False):
+        here = Path(sys.executable).resolve().parent
+    else:
+        here = Path(__file__).resolve().parent
     probe = here / ".agy-write-test"
     try:
         probe.write_bytes(b"1")
@@ -2768,7 +2773,11 @@ def cmd_status(explicit: str | None = None):
             for q in paths[1:]:
                 print(f"      {q}")
     print()
-    print("Подсказка: клиентский патч недостаточен без DNS с подменой гео.")
+    if _net_state_load().get("enabled"):
+        print(f"Подсказка: обход включён — вердикт Google показывает `{TOOL_NAME} net status`.")
+    else:
+        print(f"Подсказка: клиентский патч не снимает серверный отказ по региону — "
+              f"`{TOOL_NAME} net auto`.")
 
 
 def resolve_targets(sel: str, explicit: str | None) -> dict[str, Path]:
@@ -2803,6 +2812,7 @@ def cmd_unlock(sel: str, if_needed: bool, explicit: str | None, plans: bool = Tr
         print(f"    -> {res}")
         if not patch_ok(res):
             rc = 1
+    _net_reapply_after_patch()
     if not explicit and sel in ("all", "app"):
         groups = _target_groups()
         extra = [(k, q) for k in ("manager", "cli", "ide")
@@ -3051,7 +3061,15 @@ _LS_REFUSAL_RE = re.compile(r"user location is not supported|unsupported_locatio
 _LS_PLANS_REFUSAL_RE = re.compile(
     r'refusal\s*=\s*"[^"\n]*not eligible'
     r'|(?:failure|error)_kind\s*=\s*licen[xs]e_required', re.I)
-_LS_DETECTED_RE = re.compile(r'detected_location\\?":\s*\\?"([A-Z]{2})')
+# Регион два сервиса пишут по-разному: API — JSON («detected_location":"BY»),
+# AICode в 2.41 — текстом («Detected location: BY.»). В _scan_ls_log берём
+# ПОСЛЕДНЕЕ вхождение: после переключения выхода регион в логе меняется, а
+# первое — уже история.
+_LS_DETECTED_RE = re.compile(
+    r'detected_location\\?"\s*:\s*\\?"([A-Z]{2})|Detected location:\s*([A-Z]{2})')
+_LS_TS_RE = re.compile(r'([EWI])(\d{4}) (\d{2}:\d{2}:\d{2})')
+_LS_START_RE = re.compile(r'Language server version:')
+_LS_AICODE_RE = re.compile(r'AICode request for \w+ failed')
 # 402 Payment Required на обмене токена — вердикт Google по аккаунту/региону,
 # а не сломанный geo-DNS: запрос дошёл до oauth2 и получил ответ. В логе это
 # выглядит как `Post "https://oauth2.googleapis.com/token": Payment Required`
@@ -3073,10 +3091,12 @@ def _scan_ls_log(text: str):
     count = 0
     plans_seen = False
     token_seen = False
-    m = _LS_DETECTED_RE.search(text)
+    m = None
+    for m in _LS_DETECTED_RE.finditer(text):
+        pass
     if m:
         verdict = "location-block"
-        detail = m.group(1)
+        detail = m.group(1) or m.group(2)
     for line in text.splitlines():
         low = line.lower()
         if _is_token_402(line):
@@ -3142,11 +3162,11 @@ def _read_log_tail(path: Path, limit: int = 512 * 1024) -> str | None:
 
 
 def cmd_doctor() -> int:
-    """Диагностика «пропатчено, но ineligible»: клиент, лог LS, DNS-покрытие."""
+    """Диагностика «пропатчено, но ineligible»: клиент, лог LS, DNS-покрытие, обход."""
     rc = 0
     print(f"{TOOL_NAME} doctor  ({sys.platform})")
 
-    print("\n[1/3] клиент")
+    print("\n[1/4] клиент")
     t = find_all_targets()
     p = t.get("manager")
     if p is None:
@@ -3192,7 +3212,7 @@ def cmd_doctor() -> int:
             print(f"  [!] CLI не пропатчен — сначала: {TOOL_NAME} unlock cli")
             rc = 1
 
-    print("\n[2/3] лог language_server")
+    print("\n[2/4] лог language_server")
     logs = _ls_log_paths()
     verdict = detail = last_ts = None
     count = 0
@@ -3239,7 +3259,7 @@ def cmd_doctor() -> int:
         if note:
             print(f"  [!] {note}")
 
-    print("\n[3/3] DNS-покрытие geo-провайдера")
+    print("\n[3/4] DNS-покрытие geo-провайдера")
     old_timeout = socket.getdefaulttimeout()
     socket.setdefaulttimeout(4.0)
     resolved = []
@@ -3278,8 +3298,49 @@ def cmd_doctor() -> int:
     api_custom = any(kind_of.get(h) == "custom" for h in DOCTOR_DOMAINS
                      if h not in DOCTOR_AUTH_DOMAINS)
 
+    # Реальный вердикт Google даёт только сам клиент: doctor смотрит, что
+    # language_server получал после последнего запуска, а не только DNS.
+    print("\n[4/4] обход (net)")
+    st = _net_state_load()
+    port = int(st.get("port") or NET_PORT)
+    if st.get("enabled"):
+        alive = _net_router_alive(port)
+        print(f"  включён с {_fmt_when(float(st.get('enabled_at') or 0))}, "
+              f"выход «{st.get('exit')}»")
+        print(f"  роутер: {'запущен' if alive else 'НЕ запущен'} на 127.0.0.1:{port}")
+        print(f"  {NET_PROXY_ENV}: {_net_env_get() or '-'}")
+        if not alive:
+            print("  [!] переменная указывает на роутер, а он не работает — Antigravity "
+                  "без сети. Подними его (`net enable`) или сними обход (`net off`).")
+    else:
+        print("  выключен")
+    net_ob = _net_observe(st)
+    _print_verdict(net_ob)
+
+    ns = net_ob["state"]
     print("\nИтог:")
-    if verdict == "token-402":
+    if ns == "blocked":
+        last = net_ob["refusals"][-1]
+        if st.get("enabled"):
+            print(f"  [!] Обход включён, но выход «{st.get('exit')}» Google видит как "
+                  f"{last.get('detail') or '?'} — смени выход: `{TOOL_NAME} net use <id>` "
+                  "(список: `net exits`).")
+        else:
+            print("  [!] Сервер отказал по региону: клиентский патч это не снимает. "
+                  f"Что делать: `{TOOL_NAME} net auto` — включит обход и докажет результат по логу.")
+        rc = 1
+    elif ns == "flake":
+        print("  [!] AICode не успел в дедлайн при старте — это не отказ по региону. "
+              "Перезапусти Antigravity и повтори doctor.")
+        rc = 1
+    elif ns == "restart-needed":
+        print("  [!] Обход включён после запуска Antigravity — перезапусти её.")
+        rc = 1
+    elif ns == "ok" and st.get("enabled"):
+        print("  [+] Обход работает: после последнего запуска отказов по региону нет.")
+        if not _net_router_alive(port):
+            rc = 1
+    elif ns == "account" or verdict == "token-402":
         print("  [!] oauth2.googleapis.com/token ответил 402 Payment Required — "
               "это вердикт Google по аккаунту/региону, а не сломанный geo-DNS:")
         print("      запрос дошёл до Google, поэтому покрывать oauth2 в geo-DNS "
@@ -3287,7 +3348,7 @@ def cmd_doctor() -> int:
         print("      Что делать: VPN на всю систему с чистым IP, либо аккаунт "
               "из поддерживаемого региона.")
         rc = 1
-    elif verdict == "location-block":
+    elif verdict == "location-block" and ns in ("pending", "no-log"):
         if auth_problems:
             hosts = ", ".join(f"{h} ({k})" for h, k in auth_problems)
             print(f"  [!] Домены входа не идут в Google: {hosts}.")
@@ -3315,6 +3376,9 @@ def cmd_doctor() -> int:
             print("  [!] Сервер отказал по региону, хотя DNS покрытие выглядит "
                   "нормальным: нужен VPN на всю систему или https_proxy для LS.")
         rc = 1
+    elif verdict == "location-block":
+        print("  [+] В хвосте лога остались старые отказы по региону, но после "
+              "последнего запуска language_server их нет.")
     elif dead:
         print(f"  [!] Нет TCP:443 до релея ({', '.join(h for h, _ in dead)}): "
               "API-домены не доедут. Смени узел/DNS-провайдер.")
@@ -3333,6 +3397,1372 @@ def cmd_doctor() -> int:
     return rc
 
 
+# -------------------------------------------------- netlayer ---
+# Патч снимает только клиентские проверки; «где ты находишься» Google решает
+# на API-хостах по IP. netlayer заводит трафик этих хостов в локальный роутер,
+# а роутер отправляет его через выход из таблицы (SNI-прокси geo-провайдера).
+# TLS не расшифровывается: роутер только переносит байты, сертификат Google
+# проверяет сам клиент. Вход (accounts/oauth2/www) сюда не входит — его подмена
+# ломает вход.
+
+# Весь набор должен уходить через ОДИН выход: разные IP у родственных хостов
+# Google помечает (в логе это выглядит как отказ/капча без кода региона).
+NET_HOSTS = (
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com",
+    "businessaicode.googleapis.com",
+    "cloudaicompanion.googleapis.com",
+    "antigravity-pa.googleapis.com",
+    "aida.googleapis.com",
+)
+# Проба живости выхода: запрос без токена. 401 = выход живой и отдаёт настоящий
+# Google (сертификат проверен). Регион проба НЕ различает: из РБ напрямую тот же
+# 401, а AICode без токена отвечает 404. Вердикт по региону даёт только лог
+# language_server после того, как клиент пошёл через выход (_scan_ls_log).
+NET_PROBE_HOST = "cloudcode-pa.googleapis.com"
+NET_PROBE_PATH = "/v1internal:loadCodeAssist"
+NET_PORT = 17890
+NET_CONNECT_TIMEOUT = 6.0
+NET_IDLE_TIMEOUT = 900.0        # LS держит длинные стримы, раньше резать нельзя
+# AICode опрашивается раз в минуту: три чистых опроса после запуска = регион принят.
+NET_OBSERVE_SECONDS = 180
+NET_PROXY_RENAME_FROM = b"https_proxy"
+NET_PROXY_RENAME_TO = b"AGYSHA_PROX"     # та же длина, 11 байт
+NET_PROXY_ENV = "AGYSHA_PROX"
+# Другие анлокеры тем же приёмом пишут сюда своё имя; чужую замену не трогаем.
+NET_FOREIGN_RENAMES = (b"AGY_LS_PROXY",)
+NET_EXITS_URL = "https://raw.githubusercontent.com/Ezhuk1/agysha/main/net-exits.json"
+# Стартовая таблица выходов; net-exits.json в состоянии перекрывает её.
+# В таблице только то, что прошло проверку на живом клиенте. Главный сервер
+# bezmezhau (143.20.64.55) Google видит как BY — на AICode отвечает «Detected
+# location: BY», поэтому выходом не является.
+NET_EXITS_BUILTIN = {
+    "version": 1,
+    "exits": [
+        {"id": "xbox", "addr": "31.58.216.201", "note": "bezmezhau Xbox"},
+    ],
+}
+
+_NET_RE_DETECTED = re.compile(
+    r'detected_location\\?"\s*:\s*\\?"([A-Za-z]{2})|Detected location:\s*([A-Za-z]{2})')
+_NET_REASONS = (
+    "LOCATION_NOT_ELIGIBLE",
+    "UNSUPPORTED_LOCATION",
+    "FAILED_PRECONDITION",
+    "PERMISSION_DENIED",
+    "UNAUTHENTICATED",
+    "SUBSCRIPTION_REQUIRED",
+)
+
+
+def _net_state_path() -> Path:
+    return _state_path("net.json")
+
+
+_NET_STATE_TYPES = {"enabled": (bool,), "steer": (str, type(None)),
+                    "exit": (str, type(None)), "upstream": (str, type(None)),
+                    "port": (int,), "enabled_at": (int, float),
+                    "switched_at": (int, float)}
+
+
+def _net_state_load() -> dict:
+    """Настройки netlayer: enabled, steer (rename|hosts), exit, upstream, port."""
+    st = {"enabled": False, "steer": None, "exit": None, "upstream": None,
+          "port": NET_PORT, "enabled_at": 0, "switched_at": 0.0}
+    try:
+        raw = json.loads(_net_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    if isinstance(raw, dict):
+        for k in st:
+            if k in raw and isinstance(raw[k], _NET_STATE_TYPES[k]):
+                st[k] = raw[k]
+    return st
+
+
+def _net_state_save(st: dict) -> None:
+    try:
+        _net_state_path().write_text(json.dumps(st, indent=1), encoding="utf-8")
+    except OSError as e:
+        print(f"[!] не сохранить состояние net: {e}")
+
+
+def _net_exits_path() -> Path:
+    """Локальная копия таблицы; публикуемая лежит в корне репо под именем
+    net-exits.json, поэтому локальная названа иначе — при запуске из клона
+    имена не должны совпадать."""
+    return _state_path("net-exits.local.json")
+
+
+def _net_normalize_exits(raw) -> list | None:
+    """Список выходов из разобранного JSON; None — формат не тот."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("exits"), list):
+        return None
+    out, seen = [], set()
+    for e in raw["exits"]:
+        if not isinstance(e, dict) or not isinstance(e.get("addr"), str) or not e["addr"]:
+            continue
+        e = dict(e)
+        e.setdefault("id", e["addr"])
+        if not isinstance(e["id"], str) or not e["id"] or e["id"] in seen:
+            continue
+        seen.add(e["id"])
+        out.append(e)
+    return out
+
+
+def _net_exits_load() -> dict:
+    """Таблица выходов: встроенная, перекрытая net-exits.local.json из состояния."""
+    tbl = json.loads(json.dumps(NET_EXITS_BUILTIN))
+    try:
+        raw = json.loads(_net_exits_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = None
+    ext = _net_normalize_exits(raw)
+    if ext:
+        seen = {e["id"] for e in ext}
+        tbl["exits"] = ext + [e for e in tbl["exits"] if e["id"] not in seen]
+        if isinstance(raw.get("version"), int):
+            tbl["version"] = raw["version"]
+    return tbl
+
+
+def _net_route_addrs(st: dict, tbl: dict | None = None) -> list:
+    """Адреса выходов в порядке попытки; выбранный выход первым."""
+    tbl = tbl or _net_exits_load()
+    addrs = []
+    for e in tbl["exits"]:
+        if e["id"] == st.get("exit") and e["addr"] not in addrs:
+            addrs.append(e["addr"])
+    for e in tbl["exits"]:
+        if e["addr"] not in addrs:
+            addrs.append(e["addr"])
+    return addrs
+
+
+def _net_via_addr(via: str):
+    """Адрес выхода: 'IP' -> (IP, 443); 'IP:порт' или '[v6]:порт' -> как записано."""
+    hp = _split_hostport(via)
+    if hp and hp[0]:
+        return hp
+    return via, 443
+
+
+def net_tls_request(host: str, path: str, method: str = "POST", body: bytes = b"{}",
+                    via: str | None = None, timeout: float = 6.0):
+    """Запрос к host с настоящим SNI; TCP идёт к via (IP выхода), если задан.
+
+    -> dict(status, body, ms, err). err != None — HTTP-ответа не было.
+    """
+    import http.client
+    import ssl
+
+    res = {"status": None, "body": "", "ms": None, "err": None}
+    t0 = time.monotonic()
+    tls = raw = None
+    try:
+        vhost, vport = _net_via_addr(via) if via else (host, 443)
+        infos = socket.getaddrinfo(vhost, vport, 0, socket.SOCK_STREAM)
+        last = None
+        for fam, typ, proto, _cn, sa in infos:
+            s = socket.socket(fam, typ, proto)
+            s.settimeout(timeout)
+            try:
+                s.connect(sa)
+                raw = s
+                break
+            except OSError as e:
+                last = e
+                s.close()
+        if raw is None:
+            raise last or OSError(f"no address for {via or host}")
+        ctx = ssl.create_default_context()
+        ctx.set_alpn_protocols(["http/1.1"])
+        tls = ctx.wrap_socket(raw, server_hostname=host)
+        raw = None
+        hdr = (f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n"
+               "Content-Type: application/json\r\n"
+               f"Content-Length: {len(body)}\r\nUser-Agent: {TOOL_NAME}/{VERSION}\r\n"
+               "Connection: close\r\n\r\n")
+        tls.sendall(hdr.encode("ascii") + body)
+        resp = http.client.HTTPResponse(tls, method=method)
+        resp.begin()
+        res["status"] = resp.status
+        res["body"] = resp.read(4096).decode("utf-8", errors="replace")
+    except ssl.SSLCertVerificationError as e:
+        res["err"] = "cert: " + (e.verify_message or "").strip()
+    except (ssl.SSLError, OSError, http.client.HTTPException, ValueError) as e:
+        res["err"] = type(e).__name__ + ": " + str(e).strip()
+    finally:
+        for s in (tls, raw):
+            try:
+                if s is not None:
+                    s.close()
+            except OSError:
+                pass
+        res["ms"] = int((time.monotonic() - t0) * 1000)
+    return res
+
+
+def net_classify(status: int, body: str):
+    """(kind, reason, detected) по ответу на запрос без токена.
+
+    kind: ok — выход живой и отдаёт Google; location — отказ по региону
+    (без токена почти не встречается, но код региона вытащить нужно);
+    unknown — ответ есть, о регионе ничего не говорит.
+    """
+    low = body.lower()
+    m = _NET_RE_DETECTED.search(body)
+    detected = (m.group(1) or m.group(2)).upper() if m else None
+    reason = next((r for r in _NET_REASONS if r in body), None)
+    if status == 401:
+        return "ok", reason or "UNAUTHENTICATED", detected
+    if status in (400, 403) and ("location" in low or detected):
+        return "location", reason, detected
+    return "unknown", reason, detected
+
+
+def net_probe(host: str, via: str | None = None, timeout: float = 6.0,
+              path: str | None = None, method: str = "POST") -> dict:
+    """Замер одного пути (host через via): жив ли выход, что отвечает Google."""
+    r = net_tls_request(host, path or NET_PROBE_PATH, method=method, via=via,
+                        timeout=timeout)
+    out = {"host": host, "via": via or "direct", "status": r["status"], "ms": r["ms"],
+           "err": r["err"], "alive": r["err"] is None, "kind": None, "reason": None,
+           "detected": None, "snippet": ""}
+    if r["err"]:
+        low = r["err"].lower()
+        out["kind"] = "cert" if low.startswith("cert:") else "dead"
+        return out
+    out["kind"], out["reason"], out["detected"] = net_classify(r["status"], r["body"])
+    out["snippet"] = " ".join(r["body"][:160].split())
+    return out
+
+
+def _net_exit_alive(addr: str, timeout: float = 4.0) -> bool:
+    """Выход живой: через него приходит настоящий Google (401 на пробе)."""
+    return net_probe(NET_PROBE_HOST, addr, timeout=timeout)["kind"] == "ok"
+
+
+def _read_request_head(conn) -> bytes | None:
+    """Заголовки HTTP-запроса до пустой строки; None — обрыв или лимит."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        if len(buf) > 65536:
+            return None
+        try:
+            chunk = conn.recv(4096)
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def _split_hostport(tok: str):
+    """'host:443' -> (host, 443); '[v6]:443' тоже. None при мусоре."""
+    if tok.startswith("["):
+        host, sep, rest = tok[1:].partition("]")
+        if sep and rest.startswith(":"):
+            try:
+                return host.lower(), int(rest[1:])
+            except ValueError:
+                return None
+        return None
+    host, sep, port = tok.rpartition(":")
+    if not sep or not host:
+        return None
+    try:
+        return host.lower(), int(port)
+    except ValueError:
+        return None
+
+
+def _net_close(s) -> None:
+    """Закрыть сокет так, чтобы партнёр увидел EOF, а не RST: RST Windows
+    шлёт, если закрыть сокет с непрочитанными данными (клиент уже успел
+    отправить ClientHello, пока мы не смогли подключиться к выходу)."""
+    if s is None:
+        return
+    try:
+        s.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+    try:
+        s.settimeout(0.5)
+        while s.recv(65536):
+            pass
+    except OSError:
+        pass
+    try:
+        s.close()
+    except OSError:
+        pass
+
+
+class NetRouter:
+    """Loopback HTTP CONNECT-роутер: хосты Antigravity → выход, остальное напрямую.
+
+    TLS не расшифровывается: роутер видит только имя хоста из CONNECT.
+    """
+
+    def __init__(self, port: int = NET_PORT, addrs=None, proxy: str | None = None,
+                 log=None, idle: float = NET_IDLE_TIMEOUT, trace=None):
+        import threading
+        self.port = port
+        self.addrs = list(addrs or [])
+        self.proxy = proxy
+        self.idle = idle
+        self.trace = trace
+        self._log_cb = log or (lambda msg: None)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._srv = None
+        self._tunnels = set()
+        self.follow = False       # брать выходы из состояния (меняется net use)
+        self.stop_when_disabled = False   # сервисный режим: выйти после `net off`
+        self._draining_since = None
+        self.stats = {"conns": 0, "routed": 0, "direct": 0, "failed": 0}
+
+    def log(self, msg: str) -> None:
+        try:
+            self._log_cb(f"{time.strftime('%H:%M:%S')} {msg}")
+        except Exception:
+            pass
+
+    def _follow(self) -> None:
+        """Выходы из состояния; при смене переподключаем клиентов к новому.
+
+        После `net off` работающий Antigravity всё ещё идёт в роутер (переменная
+        досталась ему при старте), поэтому роутер не падает, а ходит напрямую —
+        и останавливается, когда туннелей не осталось."""
+        st = _net_state_load()
+        off = not st.get("enabled") and self.stop_when_disabled
+        if st.get("upstream") or st.get("exit") == "direct" or off:
+            addrs = []
+        else:
+            addrs = _net_route_addrs(st)
+        if off:
+            if self._draining_since is None:
+                self.log("обход выключен: хожу напрямую, пока работает Antigravity")
+                self._draining_since = time.monotonic()
+            if not self._tunnels and time.monotonic() - self._draining_since > 120:
+                self.log("туннелей нет — роутер останавливается")
+                self.stop()
+                return
+        else:
+            self._draining_since = None
+        if addrs != self.addrs:
+            self.log(f"выходы: {', '.join(addrs) or 'напрямую'}; "
+                     f"переподключено туннелей: {self.set_addrs(addrs)}")
+
+    def listen(self) -> int:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if not sys.platform.startswith("win"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", self.port))
+        s.listen(128)
+        s.settimeout(1.0)
+        self._srv = s
+        self.port = s.getsockname()[1]
+        return self.port
+
+    def serve_forever(self) -> None:
+        import threading
+        if self._srv is None:
+            self.listen()
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._srv.accept()
+            except socket.timeout:
+                if self.follow:
+                    try:
+                        self._follow()
+                    except Exception as e:
+                        self.log(f"state reload: {type(e).__name__}")
+                continue
+            except OSError:
+                if self._stop.is_set():
+                    break
+                raise
+            self.stats["conns"] += 1
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._srv is not None:
+            try:
+                self._srv.close()
+            except OSError:
+                pass
+        self.close_tunnels()
+
+    def close_tunnels(self) -> int:
+        """Разорвать текущие туннели (клиент переподключится — уже к новому выходу)."""
+        with self._lock:
+            tunnels = list(self._tunnels)
+            self._tunnels.clear()
+        for a, b in tunnels:
+            for s in (a, b):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        return len(tunnels)
+
+    def set_addrs(self, addrs) -> int:
+        """Сменить порядок выходов и переподключить клиентов к новому."""
+        self.addrs = list(addrs)
+        return self.close_tunnels()
+
+    def _dial(self, host: str, port: int):
+        """Исходящее соединение: через выход для хостов Antigravity, иначе напрямую.
+        -> (socket | None, via): via — путь, для трассировки."""
+        if self.proxy:
+            s = _net_dial_proxy(self.proxy, host, port)
+            if s is not None:
+                self.stats["routed"] += 1
+                return s, "proxy"
+        elif host in NET_HOSTS and port == 443:
+            for via in self.addrs:
+                vh, vp = _net_via_addr(via)
+                try:
+                    s = socket.create_connection((vh, vp), timeout=NET_CONNECT_TIMEOUT)
+                except OSError as e:
+                    self.log(f"exit {via} down for {host}: {type(e).__name__}")
+                    continue
+                self.stats["routed"] += 1
+                return s, via
+            if self.addrs:
+                self.log(f"no live exit for {host}, going direct")
+        try:
+            s = socket.create_connection((host, port), timeout=NET_CONNECT_TIMEOUT)
+        except OSError as e:
+            self.log(f"direct {host} failed: {type(e).__name__}")
+            return None, "direct"
+        self.stats["direct"] += 1
+        return s, "direct"
+
+    def _handle(self, conn) -> None:
+        t0 = time.monotonic()
+        up = None
+        info = {"host": None, "via": None, "t0": t0, "dial_ms": None, "t_client": None,
+                "t_server": None, "up": 0, "down": 0, "closed_by": None, "err": None}
+        try:
+            conn.settimeout(30.0)
+            head = _read_request_head(conn)
+            if head is None:
+                return
+            parts = head.split(b"\r\n", 1)[0].decode("latin-1").split()
+            hp = _split_hostport(parts[1]) if len(parts) >= 2 else None
+            if len(parts) < 2 or parts[0].upper() != "CONNECT" or hp is None:
+                conn.sendall(b"HTTP/1.1 501 Not Implemented\r\nConnection: close\r\n"
+                             b"Content-Length: 0\r\n\r\n")
+                return
+            host, port = hp
+            info["host"] = host
+            # 200 отдаём сразу, не дожидаясь выхода: клиент начинает TLS
+            # параллельно с подключением к выходу — минус один RTT. У AICode
+            # тесный дедлайн, и этот RTT решает. Не вышло — просто закрываем:
+            # клиент видит обрыв до ServerHello и повторяет.
+            conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            up, via = self._dial(host, port)
+            info["via"] = via
+            info["dial_ms"] = int((time.monotonic() - t0) * 1000)
+            if up is None:
+                self.stats["failed"] += 1
+                info["err"] = "dial-failed"
+                return
+            self._tunnel(conn, up, info)
+        except OSError as e:
+            info["err"] = type(e).__name__
+        finally:
+            _net_close(up)
+            _net_close(conn)
+            self._trace(info)
+
+    def _tunnel(self, a, b, info: dict) -> None:
+        import threading
+        for s in (a, b):
+            s.settimeout(self.idle)
+        pair = (a, b)
+        with self._lock:
+            self._tunnels.add(pair)
+
+        def pump(src, dst, tag):
+            first = "t_client" if tag == "up" else "t_server"
+            try:
+                while True:
+                    data = src.recv(65536)
+                    if not data:
+                        info["closed_by"] = info["closed_by"] or tag
+                        break
+                    if info[first] is None:
+                        info[first] = time.monotonic()
+                    info[tag] += len(data)
+                    dst.sendall(data)
+            except OSError as e:
+                info["closed_by"] = info["closed_by"] or f"{tag}:{type(e).__name__}"
+            finally:
+                for s in (a, b):
+                    try:
+                        s.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+        threading.Thread(target=pump, args=(a, b, "up"), daemon=True).start()
+        pump(b, a, "down")
+        with self._lock:
+            self._tunnels.discard(pair)
+
+    def _trace(self, info: dict) -> None:
+        if self.trace is None:
+            return
+        t0 = info["t0"]
+
+        def ms(t):
+            return "?" if t is None else str(int((t - t0) * 1000))
+        try:
+            self.trace(
+                f"{time.strftime('%H:%M:%S')} {info['host']} via {info['via']}: "
+                f"подключение {info['dial_ms']} мс, ClientHello {ms(info['t_client'])} мс, "
+                f"ServerHello {ms(info['t_server'])} мс, ↑{info['up']} Б, ↓{info['down']} Б, "
+                f"жил {int((time.monotonic() - t0) * 1000)} мс, закрыл={info['closed_by']}"
+                + (f", ошибка={info['err']}" if info.get("err") else ""))
+        except Exception:
+            pass
+
+
+def _net_dial_proxy(proxy_url: str, host: str, port: int):
+    """Соединение через чужой прокси (http://host:port, socks5://user:pass@host:port)."""
+    import base64
+    scheme, _, rest = proxy_url.partition("://")
+    creds, _, hostport = rest.rpartition("@")
+    hp = _net_via_addr(hostport)
+    if hp is None or not hp[0]:
+        return None
+    phost, pport = hp
+    s = None
+    try:
+        s = socket.create_connection((phost, pport), timeout=NET_CONNECT_TIMEOUT)
+        scheme = scheme.lower()
+        if scheme in ("http", "https"):
+            req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+            if creds:
+                req += ("Authorization: Basic "
+                        + base64.b64encode(creds.encode()).decode() + "\r\n")
+            req += "\r\n"
+            s.sendall(req.encode("ascii"))
+            head = _read_request_head(s)
+            if head is None or b" 200" not in head.split(b"\r\n", 1)[0]:
+                s.close()
+                return None
+        elif scheme in ("socks5", "socks5h", "socks"):
+            user, _, pwd = creds.partition(":")
+            s.sendall(b"\x05\x01" + (b"\x02" if creds else b"\x00"))
+            if s.recv(2) != b"\x05" + (b"\x02" if creds else b"\x00"):
+                s.close()
+                return None
+            if creds:
+                u, p = user.encode(), pwd.encode()
+                s.sendall(b"\x01" + bytes([len(u)]) + u + bytes([len(p)]) + p)
+                if s.recv(2)[:1] != b"\x01":
+                    s.close()
+                    return None
+            s.sendall(b"\x05\x01\x00\x03" + bytes([len(host)]) + host.encode()
+                      + port.to_bytes(2, "big"))
+            rep = s.recv(10)
+            if len(rep) < 2 or rep[1] != 0:
+                s.close()
+                return None
+        else:
+            s.close()
+            return None
+        s.settimeout(None)
+        return s
+    except OSError:
+        if s is not None:
+            s.close()
+        return None
+
+
+def _net_router_addrs(st: dict | None = None) -> list:
+    st = st or _net_state_load()
+    if st.get("upstream"):
+        return []
+    return _net_route_addrs(st)
+
+
+def net_router_factory(st: dict | None = None, port: int | None = None,
+                       addrs=None, proxy: str | None = None, log=None,
+                       trace=None) -> NetRouter:
+    """Роутер с настройками из состояния (или явными переопределениями)."""
+    st = st or _net_state_load()
+    return NetRouter(port=port or int(st.get("port") or NET_PORT),
+                     addrs=_net_router_addrs(st) if addrs is None else addrs,
+                     proxy=proxy or st.get("upstream") or None,
+                     log=log, trace=trace)
+
+
+def _net_alive_map(addrs, timeout: float = 4.0) -> dict:
+    """{addr: проба} параллельно — таблица выходов и net check."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return dict(zip(addrs, ex.map(lambda a: net_probe(NET_PROBE_HOST, a, timeout), addrs)))
+
+
+def cmd_net_run(exit_id: str | None = None, port: int | None = None,
+                proxy: str | None = None, trace: bool = False,
+                service: bool = False) -> int:
+    """Роутер в этом процессе (Ctrl+C — выход). Опции перекрывают состояние."""
+    st = _net_state_load()
+    addrs = None
+    if exit_id:
+        if exit_id == "direct":
+            addrs = []
+        else:
+            tbl = _net_exits_load()
+            hit = [e["addr"] for e in tbl["exits"]
+                   if e["id"] == exit_id or e["addr"] == exit_id]
+            if not hit:
+                print(f"[!] неизвестный выход: {exit_id} (см. `{TOOL_NAME} net exits`)")
+                return 2
+            addrs = hit + [a for a in _net_route_addrs(st, tbl) if a != hit[0]]
+    r = net_router_factory(st, port=port, addrs=addrs, proxy=proxy, log=print,
+                           trace=print if trace else None)
+    r.follow = exit_id is None and not proxy
+    r.stop_when_disabled = service
+    try:
+        p = r.listen()
+    except OSError as e:
+        print(f"[!] не открыть порт {r.port}: {e}")
+        return 1
+    print(f"[*] роутер на 127.0.0.1:{p}; выходы: {', '.join(r.addrs) or 'напрямую'}"
+          + (f"; upstream: {proxy}" if proxy else ""))
+    print("[*] для опыта: HTTPS_PROXY=http://127.0.0.1:%d Antigravity.exe" % p)
+    try:
+        r.serve_forever()
+    except KeyboardInterrupt:
+        print(f"\n[*] роутер остановлен: {r.stats}")
+    return 0
+
+
+def cmd_net_exits() -> int:
+    """Таблица выходов и их живость прямо сейчас (ничего не меняет)."""
+    tbl = _net_exits_load()
+    print(f"{TOOL_NAME} net exits")
+    addrs = list(dict.fromkeys(e["addr"] for e in tbl["exits"]))
+    alive = _net_alive_map(addrs, timeout=5.0)
+    mark = {"ok": "жив", "dead": "не отвечает", "cert": "не Google"}
+    for e in tbl["exits"]:
+        r = alive[e["addr"]]
+        st = "-" if r["status"] is None else r["status"]
+        print(f"  {e['id']:12} {e['addr']:16} {mark.get(r['kind'], r['kind']):14} "
+              f"{st!s:4} {r['ms']!s:>6} мс  {e.get('note', '')}")
+    print("\nЖивость ≠ регион: проба без токена отдаёт 401 и на прямом пути из РБ. "
+          "Вердикт Google по региону показывает `net status` (лог language_server).")
+    return 0
+
+
+def cmd_net_exits_update(url: str | None = None) -> int:
+    """Обновить локальную таблицу выходов (JSON того же формата, что встроенная)."""
+    url = url or NET_EXITS_URL
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"{TOOL_NAME}/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = json.loads(resp.read(65536).decode("utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[!] не получить таблицу выходов: {e}")
+        return 1
+    ext = _net_normalize_exits(raw)
+    if not ext:
+        print("[!] получен не тот формат: ждём {\"version\": N, \"exits\": [{\"id\", \"addr\"}]}")
+        return 1
+    try:
+        _net_exits_path().write_text(json.dumps({"version": raw.get("version", 1),
+                                                 "exits": ext}, indent=1),
+                                     encoding="utf-8")
+    except OSError as e:
+        print(f"[!] не сохранить таблицу выходов: {e}")
+        return 1
+    print(f"[+] таблица выходов обновлена ({len(ext)}): "
+          + ", ".join(f"{e['id']}={e['addr']}" for e in ext))
+    return 0
+
+
+def _ls_ts_to_epoch(mmdd: str, hms: str) -> float:
+    """Штамп glog «1219 13:00:09» -> epoch. Года в логе нет: берём такой, чтобы
+    штамп не оказался в будущем (31 декабря лог не должен уезжать вперёд)."""
+    try:
+        mon, day = int(mmdd[:2]), int(mmdd[2:4])
+        hh, mm, ss = (int(x) for x in hms.split(":"))
+        year = time.localtime().tm_year
+        cand = time.mktime((year, mon, day, hh, mm, ss, 0, 0, -1))
+        if cand > time.time() + 86400:
+            cand = time.mktime((year - 1, mon, day, hh, mm, ss, 0, 0, -1))
+        return cand
+    except (ValueError, IndexError, OverflowError):
+        return 0.0
+
+
+def _ls_events(text: str) -> list:
+    """События лога LS с моментами времени: старт, отказы по региону (API,
+    AICode, plans), 402 на токене. Один отказ AICode пишется двумя строками —
+    событием считаем только строку «request … failed»."""
+    out = []
+    for line in text.splitlines():
+        tm = _LS_TS_RE.search(line)
+        ts = _ls_ts_to_epoch(tm.group(2), tm.group(3)) if tm else 0.0
+        m = _LS_DETECTED_RE.search(line)
+        det = (m.group(1) or m.group(2)) if m else None
+        if _LS_START_RE.search(line):
+            kind, detail = "start", None
+        elif _is_token_402(line):
+            kind, detail = "token402", "402"
+        elif _LS_AICODE_RE.search(line) and "deadline exceeded" in line:
+            # Транспорт не успел, а не «регион не тот»: отдельное событие.
+            kind, detail = "aicode-deadline", None
+        elif "AICode" in line and (m or "LOCATION_NOT_ELIGIBLE" in line):
+            if not _LS_AICODE_RE.search(line):
+                continue
+            kind, detail = "aicode", det
+        elif _LS_PLANS_REFUSAL_RE.search(line):
+            kind, detail = "plans", "plans-refusal"
+        elif _LS_REFUSAL_RE.search(line) or "LOCATION_NOT_ELIGIBLE" in line or m:
+            kind, detail = "location", det
+        else:
+            continue
+        out.append({"ts": ts, "kind": kind, "detail": detail})
+    return out
+
+
+def _net_log_verdict(since: float | None = None):
+    """(events, logs): события всех логов LS по времени, все или после since."""
+    events, logs = [], []
+    for lp in _ls_log_paths():
+        text = _read_log_tail(lp)
+        if not text:
+            continue
+        logs.append(lp)
+        events.extend(e for e in _ls_events(text) if since is None or e["ts"] >= since)
+    events.sort(key=lambda e: e["ts"])
+    return events, logs
+
+
+def _net_observe(st: dict | None = None) -> dict:
+    """Что клиент реально получал: в текущей сессии LS, а после включения или
+    смены выхода — с того момента.
+
+    state: no-log | restart-needed | account | blocked | flake | pending | ok
+    """
+    st = st or _net_state_load()
+    events, logs = _net_log_verdict()
+    starts = [e["ts"] for e in events if e["kind"] == "start"]
+    ls_start = starts[-1] if starts else 0.0
+    enabled_at = float(st.get("enabled_at") or 0) if st.get("enabled") else 0.0
+    switched_at = float(st.get("switched_at") or 0) if st.get("enabled") else 0.0
+    base = max(ls_start, enabled_at, switched_at) if enabled_at else ls_start
+    blocked = ("location", "aicode", "plans")
+    refusals = [e for e in events if e["kind"] in blocked and e["ts"] >= base]
+    account = [e for e in events if e["kind"] == "token402" and e["ts"] >= base]
+    deadline = [e for e in events if e["kind"] == "aicode-deadline" and e["ts"] >= base]
+    observed = max(0.0, time.time() - base) if base else 0.0
+    if not logs:
+        state = "no-log"
+    elif enabled_at and ls_start < enabled_at:
+        state = "restart-needed"
+    elif account:
+        state = "account"
+    elif refusals:
+        state = "blocked"
+    elif deadline:
+        state = "flake"
+    elif observed >= NET_OBSERVE_SECONDS:
+        state = "ok"
+    else:
+        state = "pending"
+    return {"state": state, "logs": logs, "ls_start": ls_start, "base": base,
+            "refusals": refusals, "account": account, "deadline": deadline,
+            "observed": observed}
+
+
+def _net_env_get():
+    """Значение приватной переменной прокси: процесс, затем окружение пользователя."""
+    v = os.environ.get(NET_PROXY_ENV)
+    if v:
+        return v
+    if sys.platform.startswith("win"):
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+                val, _t = winreg.QueryValueEx(k, NET_PROXY_ENV)
+                return val
+        except OSError:
+            return None
+    return None
+
+
+def _net_router_alive(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.6):
+            return True
+    except OSError:
+        return False
+
+
+def _fmt_when(epoch: float) -> str:
+    return time.strftime("%d.%m %H:%M", time.localtime(epoch)) if epoch else "-"
+
+
+def _print_verdict(ob: dict) -> None:
+    """Строка вердикта по логу LS: что и когда отказало."""
+    state = ob["state"]
+    if state == "no-log":
+        print("  вердикт:    лог language_server не найден (запусти Antigravity)")
+        return
+    if state == "restart-needed":
+        print("  вердикт:    Antigravity запущен до включения обхода — перезапусти её")
+        return
+    if state == "account":
+        print(f"  вердикт:    402 на обмене токена (последняя "
+              f"{_fmt_when(ob['account'][-1]['ts'])}) — это решение Google по "
+              "аккаунту, обход сети его не снимает")
+        return
+    if state == "blocked":
+        last = ob["refusals"][-1]
+        kinds = sorted({e["kind"] for e in ob["refusals"]})
+        where = f" (detected: {last['detail']})" if last.get("detail") else ""
+        print(f"  вердикт:    Google отказал по региону{where}, "
+              f"отказов: {len(ob['refusals'])}, последний {_fmt_when(last['ts'])} "
+              f"[{', '.join(kinds)}]")
+        return
+    if state == "flake":
+        print(f"  вердикт:    AICode не успел в дедлайн при старте "
+              f"({_fmt_when(ob['deadline'][-1]['ts'])}) — это не отказ по региону; "
+              "перезапусти Antigravity")
+        return
+    if state == "pending":
+        print(f"  вердикт:    отказов после запуска нет, наблюдение "
+              f"{int(ob['observed'])}/{NET_OBSERVE_SECONDS} с — подожди и повтори")
+        return
+    print(f"  вердикт:    отказов по региону нет (наблюдение {int(ob['observed'])} с "
+          f"с запуска LS {_fmt_when(ob['ls_start'])})")
+
+
+def cmd_net_status() -> int:
+    """Включён ли обход, через какой выход идёт трафик и что отвечает Google."""
+    st = _net_state_load()
+    print(f"{TOOL_NAME} net status")
+    if st.get("enabled"):
+        print(f"  обход:      включён {_fmt_when(float(st.get('enabled_at') or 0))}")
+    else:
+        print("  обход:      выключен")
+    port = int(st.get("port") or NET_PORT)
+    print(f"  роутер:     {'запущен' if _net_router_alive(port) else 'не запущен'} "
+          f"на 127.0.0.1:{port}")
+    print(f"  переменная: {NET_PROXY_ENV}={_net_env_get() or '-'}")
+    if st.get("upstream"):
+        print(f"  upstream:   {st['upstream']}")
+    sel = st.get("exit") if st.get("enabled") else None
+    marks = "".join(("*" if e["id"] == sel else "") + f"{e['id']}={e['addr']}  "
+                    for e in _net_exits_load()["exits"])
+    print(f"  выходы:     {marks.rstrip()}" + ("  (* выбранный)" if sel else ""))
+    ob = _net_observe(st)
+    _print_verdict(ob)
+    return 0 if ob["state"] == "ok" else 1
+
+
+def cmd_net_check() -> int:
+    """Замеры без изменений в системе: проходит ли каждый хост напрямую и через выходы."""
+    tbl = _net_exits_load()
+    addrs = list(dict.fromkeys(e["addr"] for e in tbl["exits"]))
+    paths = [("direct", None)] + [(a, a) for a in addrs]
+    jobs = [(h, name, via) for h in NET_HOSTS for (name, via) in paths]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        rows = list(ex.map(lambda j: (j[1], net_probe(j[0], j[2])), jobs))
+    mark = {"ok": "жив, Google отвечает 401", "unknown": "жив, ответ без вердикта",
+            "location": "отказ по региону", "dead": "не проходит", "cert": "не Google"}
+    print(f"{TOOL_NAME} net check  (проба без токена: живость, не регион)")
+    print(f"{'host':36} {'via':16} {'st':4} {'ms':>6}  результат")
+    for name, r in rows:
+        st = "-" if r["status"] is None else r["status"]
+        print(f"{r['host']:36} {name:16} {st!s:4} {r['ms']!s:>6}  {mark.get(r['kind'], r['kind'])}")
+    print()
+    _print_verdict(_net_observe())
+    return 0
+
+
+def _net_exit_id(exit_id: str, tbl: dict | None = None):
+    """id по id или по адресу; 'direct' проходит как есть. None — неизвестен."""
+    if exit_id == "direct":
+        return "direct"
+    tbl = tbl or _net_exits_load()
+    for e in tbl["exits"]:
+        if e["id"] == exit_id or e["addr"] == exit_id:
+            return e["id"]
+    return None
+
+
+def cmd_net_use(exit_id: str) -> int:
+    """Выбрать выход; работающий роутер подхватит его в течение секунды."""
+    eid = _net_exit_id(exit_id)
+    if eid is None:
+        print(f"[!] неизвестный выход: {exit_id} (см. `{TOOL_NAME} net exits`)")
+        return 2
+    st = _net_state_load()
+    st["exit"] = eid
+    _net_state_save(st)
+    tbl = _net_exits_load()
+    addr = next((e["addr"] for e in tbl["exits"] if e["id"] == eid), "напрямую")
+    print(f"[+] выход: {eid} ({addr})")
+    return 0
+
+
+# ------------------------------------------------------------- steer ---
+
+def proxy_rename_state(data: bytes) -> tuple[str, int]:
+    """Состояние приватной переменной прокси в бинаре.
+
+    patched/unpatched — https_proxy заменён на AGYSHA_PROX ровно в одном месте
+    (Go-литерал «…https_proxyHTTPS_PROXY…» встречается один раз). foreign —
+    вместо него чужое имя: стоит другой анлокер, не трогаем. unknown — литерала
+    нет. ambiguous — вхождений не одно: сборка другая, тоже не трогаем.
+    """
+    n_from = data.count(NET_PROXY_RENAME_FROM)
+    n_to = data.count(NET_PROXY_RENAME_TO)
+    if any(data.count(f) for f in NET_FOREIGN_RENAMES):
+        return "foreign", 1
+    if (n_from, n_to) == (0, 1):
+        return "patched", 1
+    if (n_from, n_to) == (1, 0):
+        return "unpatched", 1
+    if n_from == 0 and n_to == 0:
+        return "unknown", 0
+    return "ambiguous", n_from + n_to
+
+
+def _net_rename_apply(path: Path, on: bool) -> str:
+    """Вкл/выкл приватную переменную прокси в бинаре. Замена равной длины и
+    на месте: смещения, размер и бэкап не меняются; статус гейтов
+    (patched/unpatched) она тоже не меняет — это отдельный переключатель."""
+    want = "patched" if on else "unpatched"
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        return f"read-error: {e}"
+    st, _n = proxy_rename_state(data)
+    if st == want:
+        return "already"
+    if st != ("unpatched" if on else "patched"):
+        return st
+    if _locked_win(path):
+        return "locked: close Antigravity first (file is busy), then retry"
+    src = NET_PROXY_RENAME_FROM if on else NET_PROXY_RENAME_TO
+    dst = NET_PROXY_RENAME_TO if on else NET_PROXY_RENAME_FROM
+    werr = _mac_write(path, data.replace(src, dst))
+    if werr:
+        return werr
+    try:
+        st2 = proxy_rename_state(path.read_bytes())[0]
+    except OSError as e:
+        st2 = f"read-error: {e}"
+    if st2 != want:
+        _mac_write(path, data)
+        return f"verify-failed:{st2}"
+    serr = _mac_finalize(path)
+    return f"{want}:{serr}" if serr else want
+
+
+def _net_rename_all(on: bool) -> list:
+    """Приватная переменная прокси в language_server и CLI.
+    -> [(name, path, результат)]."""
+    out = []
+    t = find_all_targets()
+    for name in ("manager", "cli"):
+        p = t.get(name)
+        if p is None or not p.exists():
+            continue
+        out.append((name, p, _net_rename_apply(p, on)))
+    return out
+
+
+def _net_reapply_after_patch() -> None:
+    """Обход включён, а бинарь обновился и перепатчен: вернуть переменную."""
+    if not _net_state_load().get("enabled"):
+        return
+    for _name, _p, res in _net_rename_all(True):
+        if res in ("patched", "foreign", "ambiguous", "unknown") or ":" in res:
+            print(f"    net: переменная прокси — {res}")
+
+
+def _net_env_set(url):
+    """Пользовательская переменная NET_PROXY_ENV; url=None — снять.
+    -> текст ошибки или None. Уже запущенные процессы её не увидят."""
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0,
+                                winreg.KEY_SET_VALUE) as k:
+                if url:
+                    winreg.SetValueEx(k, NET_PROXY_ENV, 0, winreg.REG_SZ, url)
+                else:
+                    try:
+                        winreg.DeleteValue(k, NET_PROXY_ENV)
+                    except FileNotFoundError:
+                        pass
+            # Новые процессы берут окружение после рассылки WM_SETTINGCHANGE.
+            try:
+                ctypes.windll.user32.SendMessageTimeoutW(
+                    0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, None)
+            except Exception:
+                pass
+        except OSError as e:
+            return str(e)
+    elif sys.platform == "darwin":
+        import subprocess
+        cmd = ["launchctl", "setenv", NET_PROXY_ENV, url] if url else \
+            ["launchctl", "unsetenv", NET_PROXY_ENV]
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        if r.returncode != 0 and url:
+            return (r.stderr or "launchctl setenv failed").strip()
+    else:
+        # systemd-user читает environment.d при входе; для текущей сессии — сами.
+        d = Path.home() / ".config" / "environment.d"
+        conf = d / f"{TOOL_NAME}-net.conf"
+        try:
+            if url:
+                d.mkdir(parents=True, exist_ok=True)
+                conf.write_text(f"{NET_PROXY_ENV}={url}\n", encoding="utf-8")
+            else:
+                conf.unlink()
+        except OSError as e:
+            return str(e)
+    if url:
+        os.environ[NET_PROXY_ENV] = url
+    else:
+        os.environ.pop(NET_PROXY_ENV, None)
+    return None
+
+
+def _net_spawn_router() -> bool:
+    """Поднять роутер фоновым процессом, если он ещё не слушает порт."""
+    import subprocess
+    st = _net_state_load()
+    port = int(st.get("port") or NET_PORT)
+    if _net_router_alive(port):
+        return True
+    logp = _state_path("net-router.log")
+    try:
+        with open(logp, "a", encoding="utf-8", errors="replace") as fh:
+            subprocess.Popen(_net_router_cmd(), stdout=fh, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, close_fds=True,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                             | getattr(subprocess, "DETACHED_PROCESS", 0))
+    except OSError as e:
+        print(f"[!] не запустить роутер: {e}")
+        return False
+    for _ in range(24):
+        time.sleep(0.25)
+        if _net_router_alive(port):
+            return True
+    print(f"[!] роутер не поднялся, лог: {logp}")
+    return False
+
+
+def _net_router_cmd() -> list:
+    """Командная строка сервисного роутера (без окна)."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "net", "run", "--service"]
+    return [_pythonw(), str(Path(__file__).resolve()), "net", "run", "--service"]
+
+
+_NET_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def _net_autostart_install():
+    """Автозапуск роутера при входе — без прав администратора: скрытый сценарий
+    в daemon_dir и ключ Run текущего пользователя. Демон на это не опираемся:
+    задачу ONLOGON часто не дают, а запасной «refresh раз в 30 минут» роутер
+    постоянно не держит — после перезагрузки Antigravity оставалась бы без сети.
+    -> текст ошибки или None."""
+    if not sys.platform.startswith("win"):
+        return None          # Linux/macOS: роутер держит демон (systemd/launchd)
+    try:
+        import winreg
+        vbs = daemon_dir() / "net-autostart.vbs"
+        vbs.parent.mkdir(parents=True, exist_ok=True)
+        line = " ".join(f'""{a}""' for a in _net_router_cmd())
+        vbs.write_text(f'CreateObject("WScript.Shell").Run "{line}", 0, False\r\n',
+                       encoding="utf-8")
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _NET_RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, f"{TOOL_NAME}-net", 0, winreg.REG_SZ,
+                              f'wscript.exe //B //Nologo "{vbs}"')
+    except OSError as e:
+        return str(e)
+    return None
+
+
+def _net_autostart_uninstall() -> None:
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _NET_RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            try:
+                winreg.DeleteValue(k, f"{TOOL_NAME}-net")
+            except FileNotFoundError:
+                pass
+        (daemon_dir() / "net-autostart.vbs").unlink()
+    except OSError:
+        pass
+
+
+def _net_app_running() -> bool:
+    t = find_all_targets()
+    p = t.get("manager")
+    if p is not None and _locked_win(p):
+        return True
+    if not sys.platform.startswith("win"):
+        import subprocess
+        r = subprocess.run(["pgrep", "-f", "language_server"], capture_output=True)
+        return r.returncode == 0
+    return False
+
+
+def _net_app_stop() -> None:
+    """Закрыть Antigravity (аккуратно) и дождаться, пока бинарь освободится."""
+    import subprocess
+    if sys.platform.startswith("win"):
+        subprocess.run(["taskkill", "/IM", "Antigravity.exe"], capture_output=True)
+    elif sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", 'quit app "Antigravity"'], capture_output=True)
+    for _ in range(30):
+        if not _net_app_running():
+            return
+        time.sleep(0.5)
+
+
+def cmd_net_enable(steer: str = "rename", exit_id: str | None = None,
+                   proxy: str | None = None, autostart: bool = True) -> int:
+    """Включить обход: роутер + переменная прокси + выход. Antigravity должна
+    быть закрыта (бинарь занят запущенным процессом)."""
+    st = _net_state_load()
+    tbl = _net_exits_load()
+    if exit_id:
+        eid = _net_exit_id(exit_id, tbl)
+        if eid is None:
+            print(f"[!] неизвестный выход: {exit_id} (см. `{TOOL_NAME} net exits`)")
+            return 2
+        st["exit"] = eid
+    elif not st.get("exit") or _net_exit_id(st["exit"], tbl) is None:
+        st["exit"] = tbl["exits"][0]["id"] if tbl["exits"] else "direct"
+    st["upstream"] = proxy or None
+    st["steer"] = steer
+    port = int(st.get("port") or NET_PORT)
+    if steer != "rename":
+        print(f"[!] способ заведения «{steer}» пока не поддерживается")
+        return 2
+
+    # Без клиентского патча сеть не имеет смысла: сначала он.
+    cmd_unlock("all", True, None)
+    if not _net_spawn_router():
+        return 1
+    if _net_app_running():
+        print("[!] Antigravity запущена — закрой её и повтори (или `net auto --restart`)")
+        return 1
+    res = _net_rename_all(True)
+    for name, p, r in res:
+        print(f"  {name}: {p}\n    переменная прокси: {r}")
+    # Считает только language_server: трафик хостов Antigravity ходит из него,
+    # одного CLI мало.
+    if not any(name == "manager" and r in ("patched", "already") for name, _p, r in res):
+        print("[!] приватную переменную не завести в language_server — обход "
+              "включать нельзя. Выход: системный прокси или geo-DNS.")
+        return 1
+    err = _net_env_set(f"http://127.0.0.1:{port}")
+    if err:
+        print(f"[!] не задать переменную {NET_PROXY_ENV}: {err}")
+        return 1
+    st["enabled"] = True
+    st["enabled_at"] = time.time()
+    st["switched_at"] = 0.0
+    _net_state_save(st)
+    tbl = _net_exits_load()
+    addr = next((e["addr"] for e in tbl["exits"] if e["id"] == st["exit"]), "напрямую")
+    print(f"[+] обход включён: {NET_PROXY_ENV}=http://127.0.0.1:{port}, "
+          f"выход {st['exit']} ({addr})")
+    print("[i] перезапусти Antigravity: работающий процесс переменную не увидит")
+    if autostart:
+        err = _net_autostart_install()
+        if err:
+            print(f"[!] не поставить автозапуск роутера: {err} — после перезагрузки "
+                  "Antigravity потеряет сеть; выполни `net off` или запусти роутер вручную")
+        elif sys.platform.startswith("win"):
+            print("[*] роутер будет стартовать при входе в систему (Run текущего пользователя)")
+    return 0
+
+
+def cmd_net_off(restart: bool = False) -> int:
+    """Выключить обход и вернуть как было: бинарь, переменная, автозапуск, роутер."""
+    res = _net_rename_all(False)
+    if any(r.startswith("locked") for _n, _p, r in res):
+        if not restart:
+            print("[!] Antigravity запущена — закрой её и повтори `net off` "
+                  "(или `net off --restart`)")
+            return 1
+        _net_app_stop()
+        res = _net_rename_all(False)
+    rc = 0
+    for name, p, r in res:
+        print(f"  {name}: {p}\n    переменная прокси: {r}")
+        if r.startswith(("locked", "verify-failed", "read-error")) or ":" in r:
+            rc = 1
+    err = _net_env_set(None)
+    if err:
+        print(f"[!] не снять переменную {NET_PROXY_ENV}: {err}")
+        rc = 1
+    _net_autostart_uninstall()
+    st = _net_state_load()
+    st.update({"enabled": False, "steer": None, "enabled_at": 0, "switched_at": 0.0})
+    _net_state_save(st)
+    print("[-] обход выключен; работающий роутер доходит напрямую и остановится сам")
+    if restart:
+        _net_app_start()
+        print("[*] Antigravity перезапущена без обхода")
+    return rc
+
+
+def _net_wait_verdict(st: dict, timeout: float):
+    """Ждать решения Google по текущему выходу. -> (итог, _net_observe).
+
+    ok — 3 чистых опроса AICode; blocked — новый отказ после включения/смены;
+    account — 402 на токене; flake — AICode не успел в дедлайн при старте;
+    pending — время вышло раньше, чем что-то стало ясно.
+    """
+    end = time.monotonic() + timeout
+    while True:
+        ob = _net_observe(st)
+        state = ob["state"]
+        if state in ("ok", "blocked", "account", "flake", "no-log"):
+            return state, ob
+        if time.monotonic() >= end:
+            return state, ob
+        time.sleep(5)
+
+
+def cmd_net_auto(restart: bool = False, timeout: float = 420.0) -> int:
+    """Включить обход, если Google видит запрещённый регион, и доказать по логу.
+
+    Если текущий выход заблокирован — перебирает следующие из таблицы, не
+    перезапуская Antigravity: клиент сам повторяет AICode каждую минуту.
+    """
+    st = _net_state_load()
+    ob = _net_observe(st)
+    print(f"{TOOL_NAME} net auto")
+    _print_verdict(ob)
+    if not st.get("enabled") and ob["state"] == "ok":
+        print("  регион уже принят (VPN или geo-DNS) — обход не нужен")
+        return 0
+    if ob["state"] == "account":
+        return 1
+    if _net_app_running() and not restart and not st.get("enabled"):
+        print("  [!] Antigravity запущена: закрой её и повтори, либо `net auto --restart`")
+        return 1
+    if not st.get("enabled"):
+        if restart and _net_app_running():
+            _net_app_stop()
+        if cmd_net_enable() != 0:
+            return 1
+        st = _net_state_load()
+        if restart:
+            _net_app_start()
+            print("  [*] Antigravity перезапущена")
+        else:
+            print("  [i] перезапусти Antigravity; наблюдаю лог (Ctrl+C — прервать)")
+    tbl = _net_exits_load()
+    tried = []
+    restarts = 0
+    while True:
+        state, ob = _net_wait_verdict(st, timeout)
+        cur = st.get("exit")
+        if state == "ok":
+            print(f"  [+] регион принят через выход «{cur}»: отказов AICode нет "
+                  f"({int(ob['observed'])} с наблюдения)")
+            return 0
+        if state == "account":
+            _print_verdict(ob)
+            return 1
+        if state == "flake":
+            # AICode при старте не успел в дедлайн (на разрешённый запрос бэкенд
+            # отвечает дольше, чем на отказ). Это не регион: повторный запуск
+            # обычно проходит.
+            if restart and restarts < 2:
+                restarts += 1
+                print(f"  [*] AICode не успел в дедлайн при старте — перезапускаю "
+                      f"Antigravity ({restarts}/2)")
+                _net_app_stop()
+                _net_app_start()
+                time.sleep(3)
+                continue
+            print("  [!] AICode не успел в дедлайн при старте — перезапусти Antigravity "
+                  "и повтори `net status`")
+            return 1
+        if state != "blocked":
+            _print_verdict(ob)
+            return 1
+        tried.append(cur)
+        _print_verdict(ob)
+        nxt = next((e["id"] for e in tbl["exits"]
+                    if e["id"] not in tried and _net_exit_alive(e["addr"])), None)
+        if nxt is None:
+            print("  [!] живых выходов больше нет: подставь свой прокси "
+                  "(`net enable --proxy socks5://…`) или включи VPN")
+            return 1
+        cmd_net_use(nxt)
+        st = _net_state_load()
+        st["switched_at"] = time.time()
+        _net_state_save(st)
+        print(f"  [*] пробую выход «{nxt}» (клиент повторит AICode в течение минуты)")
+
+
+def _net_app_start() -> None:
+    import subprocess
+    exe = _antigravity_exe(find_all_targets().get("manager"))
+    if exe is None:
+        return
+    if sys.platform.startswith("win"):
+        subprocess.Popen([str(exe)], env=os.environ.copy())
+    elif sys.platform == "darwin":
+        subprocess.run(["open", "-a", "Antigravity"], capture_output=True)
+
+
+def cmd_net(op: str | None, args) -> int:
+    if op == "status":
+        return cmd_net_status()
+    if op == "check":
+        return cmd_net_check()
+    if op == "exits":
+        return cmd_net_exits_update(args.url) if args.op == "update" else cmd_net_exits()
+    if op == "use":
+        return cmd_net_use(args.exit)
+    if op == "enable":
+        return cmd_net_enable(args.steer, args.exit, args.proxy, args.autostart)
+    if op == "off":
+        return cmd_net_off(args.restart)
+    if op == "auto":
+        return cmd_net_auto(args.restart)
+    if op == "run":
+        return cmd_net_run(args.exit, args.port, args.proxy, args.trace, args.service)
+    print(f"укажите операцию: {TOOL_NAME} net status|check|exits|use|enable|auto|off|run")
+    return 2
+
+
 # -------------------------------------------------- daemon ---
 
 def daemon_dir() -> Path:
@@ -3342,11 +4772,42 @@ def daemon_dir() -> Path:
     return Path.home() / f".{TOOL_NAME}"
 
 
+def _net_router_daemon() -> None:
+    """Роутер потоком внутри демона: живёт, пока включён обход; при сбое
+    перезапускается. Лог — net-router.log рядом с логами демона."""
+    import threading
+
+    def run():
+        quiet = False
+        while True:
+            try:
+                logp = daemon_dir() / "net-router.log"
+                daemon_dir().mkdir(parents=True, exist_ok=True)
+                with open(logp, "a", encoding="utf-8", errors="replace") as fh:
+                    r = net_router_factory(log=lambda m: (fh.write(m + "\n"), fh.flush()))
+                    r.follow = True
+                    r.stop_when_disabled = True
+                    r.listen()
+                    r.serve_forever()
+                    return          # остановлен выключением обхода
+            except OSError as e:
+                if not quiet:       # порт занят другим роутером — без спама
+                    print(f"[!] роутер: {e}; повторю через 15 с")
+                    quiet = True
+            except Exception as e:
+                print(f"[!] роутер: {type(e).__name__}: {e}")
+            time.sleep(15)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 def daemon_run(poll: float = 5.0, once: bool = False):
     if not (0 < poll < float("inf")):
         print(f"[!] недопустимый интервал поллинга: {poll}")
         return 2
     print(f"[*] {TOOL_NAME} daemon: слежу за целями, интервал {poll}с (Ctrl+C — выход)")
+    if not once and _net_state_load().get("enabled"):
+        _net_router_daemon()      # refresh — разовая работа, роутер ему не нужен
     last: dict[str, str] = {}
     failed_at: dict[str, float] = {}
     while True:
@@ -3376,6 +4837,8 @@ def daemon_run(poll: float = 5.0, once: bool = False):
                             res = f"patch-error:{e}"
                         print(f"    -> {res}")
                         if patch_ok(res):
+                            # Обход включён, бинарь обновился: вернуть переменную.
+                            _net_reapply_after_patch()
                             failed_at.pop(key, None)
                             last[key] = st
                         else:
@@ -3404,7 +4867,10 @@ def daemon_run(poll: float = 5.0, once: bool = False):
 
 def _run_win(cmd: list[str]):
     import subprocess
-    return subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    # schtasks пишет в кодовой странице консоли (cp866), а text=True читал бы
+    # в ANSI (cp1251) — русские сообщения превращались в кракозябры.
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="oem",
+                          errors="replace")
 
 
 def _pythonw() -> str:
@@ -3822,6 +5288,7 @@ def interactive(custom=None):
         print("--- CHECK " + "-" * 50)
         print("[8]  DNS check (doctor)      patch, LS log and geo-DNS diagnosis")
         print("[9]  Запустить Antigravity   запуск, логи в файл (отладка)")
+        print("[10] Обход гео (net)         роутер + выход: включить и проверить по логу")
         print()
         print("[0]  Exit                    quit the patcher")
         print(_c("Tip: patches are reversible - use RESTORE any time.", "dim"))
@@ -3835,7 +5302,7 @@ def interactive(custom=None):
             break
         if ch == "":
             continue
-        if ch not in {str(i) for i in range(1, 10)}:
+        if ch not in {str(i) for i in range(1, 11)}:
             print("[!] Invalid choice")
             _pause()
             continue
@@ -3881,6 +5348,19 @@ def interactive(custom=None):
                 print(f"[*] ошибка запуска, подробности: {launch_log}")
             else:
                 _launch_antigravity(exe, _antigravity_logs_dir(), launch_log)
+            state = _menu_state()
+            _pause()
+            _clear()
+        elif ch == "10":
+            cmd_net_status()
+            try:
+                go = input("\n  Запустить обход (net auto)? [y/N] > ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                go = ""
+                print()
+            if go in ("y", "yes", "д", "да"):
+                print()
+                cmd_net_auto(restart=False)
             state = _menu_state()
             _pause()
             _clear()
@@ -4354,6 +5834,34 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pl = sub.add_parser("plans", help="ЭКСПЕРИМЕНТАЛЬНО: патч отказа unified sign-in (2.40)")
     p_pl.add_argument("--path", default=None)
     p_pl.add_argument("--check", action="store_true", help="только проверить применимость")
+    p_n = sub.add_parser("net", help="обход серверного вердикта по региону: роутер + выходы")
+    nsub = p_n.add_subparsers(dest="net_op")
+    nsub.add_parser("status", help="обход включён?, выход, вердикт Google по логу LS")
+    nsub.add_parser("check", help="замеры: что проходит напрямую и через выходы (ничего не меняет)")
+    p_x = nsub.add_parser("exits", help="таблица выходов и их живость")
+    p_x.add_argument("op", nargs="?", default="list", choices=["list", "update"])
+    p_x.add_argument("--url", default=None, help="откуда взять таблицу (update)")
+    p_u = nsub.add_parser("use", help="выбрать выход (id, адрес или direct)")
+    p_u.add_argument("exit")
+    p_e = nsub.add_parser("enable", help="включить обход: роутер + переменная прокси + выход")
+    p_e.add_argument("--steer", default="rename", choices=["rename"])
+    p_e.add_argument("--exit", default=None, help="id или адрес выхода")
+    p_e.add_argument("--proxy", default=None, help="свой прокси для хостов Antigravity")
+    p_e.add_argument("--no-autostart", dest="autostart", action="store_false",
+                     help="не ставить автозапуск роутера при входе")
+    p_o = nsub.add_parser("off", help="выключить обход и вернуть как было")
+    p_o.add_argument("--restart", action="store_true",
+                     help="сам закрыть и снова открыть Antigravity")
+    p_a = nsub.add_parser("auto", help="включить обход, если регион заблокирован, и доказать по логу")
+    p_a.add_argument("--restart", action="store_true",
+                     help="сам закрыть и снова открыть Antigravity")
+    p_nr = nsub.add_parser("run", help="запустить роутер в этом процессе")
+    p_nr.add_argument("--exit", default=None, help="id или IP выхода первым")
+    p_nr.add_argument("--port", type=int, default=None)
+    p_nr.add_argument("--proxy", default=None, help="чужой прокси http(s):// или socks5://")
+    p_nr.add_argument("--trace", action="store_true", help="трассировка каждого туннеля")
+    p_nr.add_argument("--service", action="store_true",
+                      help="сервисный режим: остановиться, когда обход выключат")
     return ap
 
 
@@ -4422,6 +5930,8 @@ def main(argv=None):
         return cmd_plans(args.path, args.check)
     if args.cmd == "doctor":
         return cmd_doctor()
+    if args.cmd == "net":
+        return cmd_net(args.net_op, args)
     ap.print_help()
     return 2
 

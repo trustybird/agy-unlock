@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "exits": [
+  {"id": "xbox", "addr": "31.58.216.201", "note": "bezmezhau Xbox"}
+ ]
+}

@@ -1,5 +1,11 @@
 signatures.local.json
 signatures.local.prev.json
+net.json
+net-exits.local.json
+net-router.log
+antigravity-launch.log
+autoupdate.json
+autoupdate-error.log
 __pycache__/
 *.pyc
 dist/
