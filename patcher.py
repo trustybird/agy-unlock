@@ -70,10 +70,11 @@ Agysha - unlock Antigravity.
   API-домены, вход намеренно не трогают (иначе висит сплэш IDE), подмена
   ломает вход.
 
-Не переносится из confeden намеренно: переименование https_proxy ->
-AG_LS_PROXY нужно только их локальной прокси-службе (127.0.0.1:53129),
-которой здесь нет — без неё переименование лишь ломало бы lowercase
-https_proxy на Linux.
+Переименование https_proxy -> AGYSHA_PROX (у confeden то же с их AG_LS_PROXY;
+имя своё, чтобы не конфликтовать) применяет только режим net: переменную читает
+исключительно пропатченный language_server, и указывает она на наш роутер
+127.0.0.1:17890. Без включённого net литерал не трогается — одно лишь
+переименование ломало бы чтение lowercase https_proxy на Linux.
 
 Атрибуция: байт-сигнатуры MGR/CLI/ARM/IDE — AvenCores Open AG Patcher
 (GPL-3.0) / QNIX-Dev eligibility-antigravity-patcher (MIT); подходы
