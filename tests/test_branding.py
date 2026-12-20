@@ -36,7 +36,7 @@ class BrandingTests(unittest.TestCase):
         with redirect_stdout(out):
             p._banner()
         self.assertIn("Agysha - unlock Antigravity", out.getvalue())
-        self.assertIn("github.com/Ezhuk1/agysha", out.getvalue())
+        self.assertIn("github.com/trustybird/agy-unlock", out.getvalue())
 
     def test_new_optout_prevents_network_and_state_changes(self):
         for env in ({"AGYSHA_NO_UPDATE": "1"},
@@ -54,7 +54,7 @@ class BrandingTests(unittest.TestCase):
 
         def opener(request, timeout=None):
             self.assertEqual(request.full_url,
-                             "https://raw.githubusercontent.com/Ezhuk1/agysha/v9.9.9/patcher.py")
+                             "https://raw.githubusercontent.com/trustybird/agy-unlock/v9.9.9/patcher.py")
             self.assertEqual(request.get_header("User-agent"), "agysha")
             return io.BytesIO(payload)
 

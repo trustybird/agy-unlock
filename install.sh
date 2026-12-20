@@ -1,11 +1,11 @@
 #!/bin/sh
 # Agysha installer (Linux/macOS)
 # One-line install:
-#   curl -fsSL https://raw.githubusercontent.com/Ezhuk1/agysha/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.sh | bash
 # Local:  sh install.sh
 # Override:  AGYSHA_BASE_URL=https://host/dir sh install.sh
 set -eu
-DEFAULT_BASE_URL="https://raw.githubusercontent.com/Ezhuk1/agysha/main"
+DEFAULT_BASE_URL="https://raw.githubusercontent.com/trustybird/agy-unlock/main"
 BASE_URL="${AGYSHA_BASE_URL:-$DEFAULT_BASE_URL}"
 BIN_NAME="agysha"
 SRC_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || pwd)"

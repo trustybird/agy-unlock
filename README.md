@@ -15,19 +15,19 @@ Agysha убирает региональную блокировку Google Antig
 **Windows, PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/Ezhuk1/agysha/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.ps1 | iex
 ```
 
 **Windows, CMD**
 
 ```bat
-curl -fsSL https://raw.githubusercontent.com/Ezhuk1/agysha/main/install.cmd -o install.cmd && install.cmd && del install.cmd
+curl -fsSL https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.cmd -o install.cmd && install.cmd && del install.cmd
 ```
 
 **Linux и macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Ezhuk1/agysha/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.sh | bash
 ```
 
 Установщик кладёт команду `agysha` в `%LOCALAPPDATA%\Programs\agysha` на Windows или в `~/.local/bin` на Linux и macOS. Дальше:
@@ -165,4 +165,4 @@ python -m unittest discover -s tests -v
 
 Сборка исполняемого файла для Windows — `build.ps1` или `build-exe.cmd`, результат в `dist/agysha.exe`.
 
-Основано на [trustybird/agy-unlock](https://github.com/trustybird/agy-unlock). Источники сигнатур и атрибуция — в заголовке [patcher.py](patcher.py).
+Источники сигнатур и атрибуция — в заголовке [patcher.py](patcher.py).

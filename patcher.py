@@ -3433,7 +3433,7 @@ NET_PROXY_RENAME_TO = b"AGYSHA_PROX"     # та же длина, 11 байт
 NET_PROXY_ENV = "AGYSHA_PROX"
 # Другие анлокеры тем же приёмом пишут сюда своё имя; чужую замену не трогаем.
 NET_FOREIGN_RENAMES = (b"AGY_LS_PROXY",)
-NET_EXITS_URL = "https://raw.githubusercontent.com/Ezhuk1/agysha/main/net-exits.json"
+NET_EXITS_URL = "https://raw.githubusercontent.com/trustybird/agy-unlock/main/net-exits.json"
 # Стартовая таблица выходов; net-exits.json в состоянии перекрывает её.
 # В таблице только то, что прошло проверку на живом клиенте. Главный сервер
 # bezmezhau (143.20.64.55) Google видит как BY — на AICode отвечает «Detected
@@ -4075,7 +4075,7 @@ def cmd_net_exits_update(url: str | None = None) -> int:
         with urllib.request.urlopen(req, timeout=10) as resp:
             raw = json.loads(resp.read(65536).decode("utf-8"))
     except (OSError, ValueError) as e:
-        print(f"[!] не получить таблицу выходов: {e}")
+        print(f"[!] не удалось получить таблицу выходов: {e}")
         return 1
     ext = _net_normalize_exits(raw)
     if not ext:
@@ -5063,8 +5063,8 @@ def _banner():
     print(_c("Clean - No keys - No telemetry", "green"))
     print(_c(f"{TOOL_NAME} {VERSION}", "white"))
     print("+------------------------------+-------------------------------------+")
-    print("| " + _c("Repo", "yellow") + "    " +
-          _c("github.com/Ezhuk1/agysha", "white") + "                 |")
+    print("| " + _c("Repo", "yellow") + " " * 25 + "| " +
+          _c("github.com/" + UPDATE_REPO, "white") + " " * 4 + "|")
     print("+------------------------------+-------------------------------------+")
 
 
@@ -5455,7 +5455,7 @@ def cmd_plans(path=None, check_only=False) -> int:
 
 
 # ------------------------------------------------- autoupdate ---
-UPDATE_REPO = "Ezhuk1/agysha"
+UPDATE_REPO = "trustybird/agy-unlock"
 UPDATE_CHECK_INTERVAL = 24 * 3600
 UPDATE_ENV = "AGYSHA_NO_UPDATE"
 _DOWNLOAD_TOTAL_TIMEOUT = 180

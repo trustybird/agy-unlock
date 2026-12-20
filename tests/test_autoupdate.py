@@ -102,7 +102,7 @@ class FetchLatestTests(unittest.TestCase):
         op = _opener(rel)
         got = p._fetch_latest_release(_open=op)
         self.assertEqual(got, rel)
-        self.assertIn("api.github.com/repos/Ezhuk1/agysha/releases/latest",
+        self.assertIn("api.github.com/repos/trustybird/agy-unlock/releases/latest",
                       op.calls[0][0].full_url)
         self.assertEqual(op.calls[0][1], 5)  # timeout доходит до opener
 
@@ -117,7 +117,7 @@ class FetchLatestTests(unittest.TestCase):
     def test_api_down_fallback_to_redirect_tag(self):
         class RedirectResp(_FakeResp):
             def geturl(self):
-                return "https://github.com/Ezhuk1/agysha/releases/tag/v9.9.9"
+                return "https://github.com/trustybird/agy-unlock/releases/tag/v9.9.9"
 
         def op(req, timeout=None):
             if "api.github.com" in req.full_url:

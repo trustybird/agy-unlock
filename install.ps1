@@ -1,11 +1,11 @@
 # Agysha installer (Windows PowerShell)
 # One-line install:
-#   irm https://raw.githubusercontent.com/Ezhuk1/agysha/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/trustybird/agy-unlock/main/install.ps1 | iex
 # Local:  .\install.ps1
 # Override:  $env:AGYSHA_BASE_URL='https://host/dir'; irm ... | iex
 $ErrorActionPreference = 'Stop'
 
-$DefaultBase = 'https://raw.githubusercontent.com/Ezhuk1/agysha/main'
+$DefaultBase = 'https://raw.githubusercontent.com/trustybird/agy-unlock/main'
 $Base = if ($env:AGYSHA_BASE_URL) { $env:AGYSHA_BASE_URL } else { $DefaultBase }
 $InvPath = $MyInvocation.MyCommand.Path
 $ScriptDir = if ($InvPath) { Split-Path -Parent $InvPath } else { '' }
